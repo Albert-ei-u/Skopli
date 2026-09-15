@@ -1,4 +1,4 @@
-# Antigravity Build Prompt — Skopli (Backend, Time-Boxed)
+# Skopli (Backend, Time-Boxed)
 
 ## Context & Constraint (read first)
 This is for the AWS "Agents for Humans" hackathon, **Professional Agents** track. **Submission deadline is in ~2 days.** This prompt is deliberately scoped down to what can be built, tested, and demoed in that window. Do NOT add real OAuth integrations, DynamoDB, or AgentCore deployment — those are explicitly out of scope for this pass. Prioritize a small number of things working completely over many things half-working. Backend only — no frontend/UI in this task.
