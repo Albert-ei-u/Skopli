@@ -20,6 +20,7 @@ from app.live_clients.email_client import get_credentials, test_email_connection
 app = FastAPI(title="Skopli Agent API")
 SESSION_MAX_AGE = 7 * 24 * 60 * 60
 COOKIE_SECURE = os.getenv("ENVIRONMENT", "development").lower() == "production"
+COOKIE_SAMESITE = "none" if COOKIE_SECURE else "lax"
 
 def get_current_user(authorization: Optional[str] = Header(None), session: Optional[str] = Cookie(None)):
     authorization = authorization or (f"Bearer {session}" if session else None)
@@ -61,7 +62,7 @@ async def security_headers(request: Request, call_next):
 def signup(req: UserSignup, response: Response):
     try:
         user, token = signup_user(req.email, req.password, req.name)
-        response.set_cookie("skopli_session", token, max_age=SESSION_MAX_AGE, httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/")
+        response.set_cookie("skopli_session", token, max_age=SESSION_MAX_AGE, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/")
         return {"user": user}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -70,7 +71,7 @@ def signup(req: UserSignup, response: Response):
 def login(req: UserLogin, response: Response):
     try:
         user, token = login_user(req.email, req.password)
-        response.set_cookie("skopli_session", token, max_age=SESSION_MAX_AGE, httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/")
+        response.set_cookie("skopli_session", token, max_age=SESSION_MAX_AGE, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/")
         return {"user": user}
     except ValueError as e:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
