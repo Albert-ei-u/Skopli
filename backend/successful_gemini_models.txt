@@ -1,0 +1,7 @@
+--- Successful Gemini Models for this API Key ---
+models/gemma-4-26b-a4b-it
+models/gemma-4-31b-it
+models/gemini-flash-latest
+models/gemini-flash-lite-latest
+models/gemini-3-flash-preview
+models/gemini-3.1-flash-lite-preview

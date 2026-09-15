@@ -1,0 +1,28 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+!frontend/.env.example
+!backend/.env.example
+backend/.env
+frontend/.env
+
+# Runtime data
+backend/data/*.db
+backend/data/*.db-*
+backend/data/*.json
+backend/data/*.json.migrated
+backend/logs/
+*.log
+
+# Python and JavaScript artifacts
+__pycache__/
+*.py[cod]
+backend/venv/
+node_modules/
+frontend/dist/
+
+# IDE files
+.vscode/
+.idea/
+.DS_Store

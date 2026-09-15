@@ -1,0 +1,91 @@
+from typing import Dict, Any, Tuple
+import uuid
+from datetime import datetime
+from app.state import load_state, save_state
+from app.schemas import DeliverableLogEntry, RequestStatus
+from app.mock_data.calendar_client import check_conflict
+
+def draft_reply(request_id: str, client_name: str, reply_body: str) -> str:
+    """Drafts a reply to an email."""
+    state = load_state()
+    draft = {
+        "draft_id": str(uuid.uuid4()),
+        "request_id": request_id,
+        "client_name": client_name,
+        "body": reply_body,
+        "created_at": datetime.utcnow().isoformat()
+    }
+    state["drafts"].append(draft)
+    
+    for req in state["requests"]:
+        if req["request_id"] == request_id:
+            req["status"] = RequestStatus.drafted.value
+            subject = req.get("summary", "Re: Your Request")
+            
+    save_state(state)
+    
+    # Live Email Integration
+    import os
+    if os.environ.get("EMAIL_ADDRESS") and os.environ.get("EMAIL_APP_PASSWORD"):
+        from app.live_clients.email_client import save_draft_reply
+        save_draft_reply(client_name, subject, reply_body)
+        
+    return f"Reply drafted successfully for request {request_id}."
+
+def escalate_to_human(request_id: str, reason: str, human_prompt: str, urgency: str = "normal", email_summary: str = "") -> str:
+    """Escalates a request to a human with a specific prompt, urgency level, and email context."""
+    state = load_state()
+    
+    if not email_summary:
+        for req in state.get("requests", []):
+            if req.get("request_id") == request_id:
+                email_summary = req.get("summary", "")
+                break
+
+    escalation = {
+        "flag_id": str(uuid.uuid4()),
+        "related_request_id": request_id,
+        "reason": reason,
+        "human_prompt": human_prompt,
+        "urgency": urgency,
+        "email_summary": email_summary,
+        "resolved": False
+    }
+    state["escalations"].append(escalation)
+    
+    for req in state["requests"]:
+        if req["request_id"] == request_id:
+            req["status"] = RequestStatus.needs_human.value
+            req["urgency"] = urgency
+            
+    save_state(state)
+    return f"Escalated to human for request {request_id}."
+
+def check_calendar_and_propose(request_id: str, requested_date: str, requested_time: str, alternative_time: str) -> str:
+    """Checks for calendar conflict and drafts a reply proposing a time."""
+    conflict = check_conflict(requested_date, requested_time)
+    if conflict:
+        reply = f"Unfortunately, I have a conflict on {requested_date} at {requested_time}. Would {alternative_time} work instead?"
+    else:
+        reply = f"Yes, {requested_date} at {requested_time} works for me. I'll send an invite."
+    
+    return draft_reply(request_id, "Unknown", reply)
+
+def log_billable_work(request_id: str, client_name: str, description: str, hours: float) -> str:
+    """Logs billable work to the state."""
+    state = load_state()
+    entry = DeliverableLogEntry(
+        entry_id=str(uuid.uuid4()),
+        client_name=client_name,
+        description=description,
+        hours=hours,
+        date_logged=datetime.utcnow().isoformat()
+    )
+    state["deliverables"].append(entry.dict())
+    
+    for req in state["requests"]:
+        if req["request_id"] == request_id:
+            req["status"] = RequestStatus.resolved.value
+            
+    save_state(state)
+    return f"Logged {hours} hours for {client_name}."

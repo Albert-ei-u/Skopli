@@ -1,0 +1,326 @@
+import sqlite3
+import os
+from pathlib import Path
+import json
+import uuid
+import secrets
+from datetime import datetime, timedelta
+from typing import Dict, Any, List, Optional
+
+DB_FILE = Path(__file__).parent.parent / "data" / "skopli.db"
+DEFAULT_SCOPE = "system"
+
+def get_connection():
+    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_connection()
+    cursor = conn.cursor()
+    
+    # 1. users
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        user_id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        email_address TEXT,
+        email_app_password TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    
+    # Migrate existing databases that lack the new columns
+    for col, coltype in [("email_address", "TEXT"), ("email_app_password", "TEXT")]:
+        try:
+            cursor.execute(f"ALTER TABLE users ADD COLUMN {col} {coltype}")
+        except Exception:
+            pass  # Column already exists
+    
+    # 2. tokens
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS tokens (
+        token TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at TIMESTAMP NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(user_id)
+    )
+    """)
+    try:
+        cursor.execute("ALTER TABLE tokens ADD COLUMN expires_at TIMESTAMP")
+    except sqlite3.OperationalError:
+        pass
+    
+    # 3. requests
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS requests (
+        request_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL DEFAULT 'system',
+        client_name TEXT NOT NULL,
+        source_email_id TEXT,
+        summary TEXT,
+        type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        urgency TEXT DEFAULT 'normal',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    
+    # 4. escalations
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS escalations (
+        flag_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL DEFAULT 'system',
+        related_request_id TEXT,
+        reason TEXT NOT NULL,
+        human_prompt TEXT NOT NULL,
+        urgency TEXT DEFAULT 'normal',
+        email_summary TEXT,
+        resolved INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (related_request_id) REFERENCES requests(request_id)
+    )
+    """)
+    
+    # 5. drafts
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS drafts (
+        draft_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL DEFAULT 'system',
+        request_id TEXT,
+        client_name TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    
+    # 6. deliverables
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS deliverables (
+        entry_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL DEFAULT 'system',
+        request_id TEXT,
+        client_name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        hours REAL NOT NULL,
+        date_logged TIMESTAMP,
+        FOREIGN KEY (request_id) REFERENCES requests(request_id)
+    )
+    """)
+    
+    # 7. invoices
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS invoices (
+        invoice_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL DEFAULT 'system',
+        client_name TEXT NOT NULL,
+        total_amount REAL NOT NULL,
+        status TEXT DEFAULT 'draft',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
+    for table in ("requests", "escalations", "drafts", "deliverables", "invoices"):
+        try:
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT 'system'")
+        except sqlite3.OperationalError:
+            pass
+    
+    conn.commit()
+    
+    # Run automatic JSON migration
+    _migrate_from_json(conn)
+    
+    if os.getenv("ALLOW_DEMO_USER", "false").lower() != "true":
+        cursor.execute("DELETE FROM tokens WHERE user_id = 'demo-user-001'")
+        cursor.execute("DELETE FROM users WHERE user_id = 'demo-user-001'")
+        conn.commit()
+    # Email credentials are supplied through the deployment secret store, never persisted.
+    cursor.execute("UPDATE users SET email_app_password = NULL")
+    conn.commit()
+    conn.close()
+
+def _migrate_from_json(conn: sqlite3.Connection):
+    # Migrate users
+    users_file = Path(__file__).parent.parent / "data" / "users.json"
+    if users_file.exists():
+        with open(users_file, "r") as f:
+            try:
+                users = json.load(f)
+                cursor = conn.cursor()
+                for u in users:
+                    cursor.execute("""
+                        INSERT OR IGNORE INTO users (user_id, email, name, password_hash, salt)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (u["user_id"], u["email"], u["name"], u["password_hash"], u["salt"]))
+                conn.commit()
+                users_file.rename(users_file.with_suffix(".json.migrated"))
+            except Exception as e:
+                print(f"Error migrating users: {e}")
+
+    # Migrate tokens
+    tokens_file = Path(__file__).parent.parent / "data" / "tokens.json"
+    if tokens_file.exists():
+        with open(tokens_file, "r") as f:
+            try:
+                tokens = json.load(f)
+                cursor = conn.cursor()
+                for token, user_id in tokens.items():
+                    cursor.execute("""
+                        INSERT OR IGNORE INTO tokens (token, user_id, expires_at)
+                        VALUES (?, ?, ?)
+                    """, (token, user_id, (datetime.utcnow() + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")))
+                conn.commit()
+                tokens_file.rename(tokens_file.with_suffix(".json.migrated"))
+            except Exception as e:
+                print(f"Error migrating tokens: {e}")
+
+    # Migrate state
+    state_file = Path(__file__).parent.parent / "data" / "state.json"
+    if state_file.exists():
+        with open(state_file, "r") as f:
+            try:
+                state = json.load(f)
+                cursor = conn.cursor()
+                for req in state.get("requests", []):
+                    cursor.execute("""
+                        INSERT OR IGNORE INTO requests (request_id, client_name, source_email_id, summary, type, status, urgency)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (req.get("request_id"), req.get("client_name"), req.get("source_email_id"), req.get("summary"), req.get("type"), req.get("status"), req.get("urgency", "normal")))
+                
+                for esc in state.get("escalations", []):
+                    cursor.execute("""
+                        INSERT OR IGNORE INTO escalations (flag_id, related_request_id, reason, human_prompt, urgency, email_summary, resolved)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (esc.get("flag_id"), esc.get("related_request_id"), esc.get("reason"), esc.get("human_prompt"), esc.get("urgency", "normal"), esc.get("email_summary"), 1 if esc.get("resolved") else 0))
+                    
+                for draft in state.get("drafts", []):
+                    cursor.execute("""
+                        INSERT OR IGNORE INTO drafts (draft_id, request_id, client_name, body, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (draft.get("draft_id"), draft.get("request_id"), draft.get("client_name"), draft.get("body"), draft.get("created_at")))
+                    
+                for deliv in state.get("deliverables", []):
+                    cursor.execute("""
+                        INSERT OR IGNORE INTO deliverables (entry_id, request_id, client_name, description, hours, date_logged)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                    """, (deliv.get("log_id") or deliv.get("entry_id", str(uuid.uuid4())), deliv.get("request_id"), deliv.get("client_name"), deliv.get("description"), deliv.get("hours"), deliv.get("timestamp") or deliv.get("date_logged")))
+                    
+                conn.commit()
+                state_file.rename(state_file.with_suffix(".json.migrated"))
+            except Exception as e:
+                print(f"Error migrating state: {e}")
+
+# --- Users ---
+def insert_user(user_id: str, email: str, name: str, pwd_hash: str, salt: str):
+    conn = get_connection()
+    conn.execute("INSERT INTO users (user_id, email, name, password_hash, salt) VALUES (?, ?, ?, ?, ?)", (user_id, email, name, pwd_hash, salt))
+    conn.commit()
+    conn.close()
+
+def get_user_by_email(email: str) -> Optional[sqlite3.Row]:
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+    conn.close()
+    return row
+
+def update_user_email_credentials(user_id: str, email_address: str, app_password: str):
+    conn = get_connection()
+    conn.execute(
+        "UPDATE users SET email_address = ?, email_app_password = ? WHERE user_id = ?",
+        (email_address, app_password, user_id)
+    )
+    conn.commit()
+    conn.close()
+
+def get_user_email_credentials(user_id: str) -> Optional[Dict[str, Any]]:
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT email_address, email_app_password FROM users WHERE user_id = ?",
+        (user_id,)
+    ).fetchone()
+    conn.close()
+    if row and row["email_address"]:
+        return {"email_address": row["email_address"], "app_password": row["email_app_password"]}
+    return None
+
+def insert_token(token: str, user_id: str, expires_at: str):
+    conn = get_connection()
+    conn.execute("INSERT INTO tokens (token, user_id, expires_at) VALUES (?, ?, ?)", (token, user_id, expires_at))
+    conn.commit()
+    conn.close()
+
+def get_user_by_token(token: str) -> Optional[sqlite3.Row]:
+    conn = get_connection()
+    row = conn.execute("SELECT u.* FROM users u JOIN tokens t ON u.user_id = t.user_id WHERE t.token = ? AND t.expires_at > CURRENT_TIMESTAMP", (token,)).fetchone()
+    conn.close()
+    return row
+
+def revoke_token(token: str):
+    conn = get_connection()
+    conn.execute("DELETE FROM tokens WHERE token = ?", (token,))
+    conn.commit()
+    conn.close()
+
+# --- Legacy State Translation ---
+def get_all_state(user_id: str = DEFAULT_SCOPE) -> Dict[str, Any]:
+    conn = get_connection()
+    
+    requests = [dict(r) for r in conn.execute("SELECT * FROM requests WHERE owner_user_id = ?", (user_id,)).fetchall()]
+    escalations = [dict(e) for e in conn.execute("SELECT * FROM escalations WHERE owner_user_id = ?", (user_id,)).fetchall()]
+    for esc in escalations:
+        esc["resolved"] = bool(esc["resolved"])
+        
+    drafts = [dict(d) for d in conn.execute("SELECT * FROM drafts WHERE owner_user_id = ?", (user_id,)).fetchall()]
+    deliverables = [dict(d) for d in conn.execute("SELECT * FROM deliverables WHERE owner_user_id = ?", (user_id,)).fetchall()]
+    for d in deliverables:
+        d["log_id"] = d.get("entry_id")
+        d["timestamp"] = d.get("date_logged")
+        
+    conn.close()
+    
+    return {
+        "requests": requests,
+        "escalations": escalations,
+        "drafts": drafts,
+        "deliverables": deliverables
+    }
+
+def save_all_state(state: Dict[str, Any], user_id: str = DEFAULT_SCOPE):
+    conn = get_connection()
+    cursor = conn.cursor()
+    
+    cursor.execute("DELETE FROM requests WHERE owner_user_id = ?", (user_id,))
+    for req in state.get("requests", []):
+        cursor.execute("INSERT INTO requests (request_id, owner_user_id, client_name, source_email_id, summary, type, status, urgency) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", 
+                       (req.get("request_id"), user_id, req.get("client_name"), req.get("source_email_id"), req.get("summary"), req.get("type"), req.get("status"), req.get("urgency", "normal")))
+                       
+    cursor.execute("DELETE FROM escalations WHERE owner_user_id = ?", (user_id,))
+    for esc in state.get("escalations", []):
+        cursor.execute("INSERT INTO escalations (flag_id, owner_user_id, related_request_id, reason, human_prompt, urgency, email_summary, resolved) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (esc.get("flag_id"), user_id, esc.get("related_request_id"), esc.get("reason"), esc.get("human_prompt"), esc.get("urgency", "normal"), esc.get("email_summary"), 1 if esc.get("resolved") else 0))
+                       
+    cursor.execute("DELETE FROM drafts WHERE owner_user_id = ?", (user_id,))
+    for draft in state.get("drafts", []):
+        cursor.execute("INSERT INTO drafts (draft_id, owner_user_id, request_id, client_name, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       (draft.get("draft_id"), user_id, draft.get("request_id"), draft.get("client_name"), draft.get("body"), draft.get("created_at", datetime.utcnow().isoformat())))
+                       
+    cursor.execute("DELETE FROM deliverables WHERE owner_user_id = ?", (user_id,))
+    for deliv in state.get("deliverables", []):
+        cursor.execute("INSERT INTO deliverables (entry_id, owner_user_id, request_id, client_name, description, hours, date_logged) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (deliv.get("log_id") or deliv.get("entry_id", str(uuid.uuid4())), user_id, deliv.get("request_id"), deliv.get("client_name"), deliv.get("description"), deliv.get("hours"), deliv.get("timestamp") or deliv.get("date_logged", datetime.utcnow().isoformat())))
+                       
+    conn.commit()
+    conn.close()
+
+def reset_db_to_demo(user_id: str = DEFAULT_SCOPE):
+    conn = get_connection()
+    for table in ("requests", "escalations", "drafts", "deliverables"):
+        conn.execute(f"DELETE FROM {table} WHERE owner_user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
