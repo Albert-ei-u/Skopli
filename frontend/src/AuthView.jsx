@@ -16,6 +16,10 @@ export default function AuthView({ onLoginSuccess }) {
       setError('Please fill in all required fields.')
       return
     }
+    if (isSignUp && password.length < 12) {
+      setError('Your password must be at least 12 characters long.')
+      return
+    }
 
     setLoading(true)
     try {
@@ -31,7 +35,12 @@ export default function AuthView({ onLoginSuccess }) {
       const data = await res.json()
       
       if (!res.ok) {
-        throw new Error(data.detail || 'Authentication failed. Please check credentials.')
+        const detail = Array.isArray(data.detail)
+          ? data.detail.map((issue) => issue.msg).join(' ')
+          : typeof data.detail === 'object'
+            ? JSON.stringify(data.detail)
+            : data.detail
+        throw new Error(detail || 'Authentication failed. Please check credentials.')
       }
 
       onLoginSuccess(data.user, data.token)
@@ -101,14 +110,16 @@ export default function AuthView({ onLoginSuccess }) {
 
           <div className="form-group">
             <label>Password</label>
-            <input
-              type="password"
-              placeholder="••••••••"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              disabled={loading}
-              required
-            />
+              <input
+                type="password"
+                placeholder="••••••••"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                disabled={loading}
+                required
+                minLength={isSignUp ? 12 : undefined}
+              />
+              {isSignUp && <span className="form-hint">Use at least 12 characters.</span>}
           </div>
 
           <button type="submit" className="btn-auth-primary" disabled={loading}>

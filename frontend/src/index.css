@@ -727,6 +727,7 @@ body {
   flex-direction: column;
   gap: 16px;
 }
+.form-hint { color: var(--text-muted); font-size: 11px; margin-top: -8px; }
 .form-group {
   display: flex;
   flex-direction: column;
