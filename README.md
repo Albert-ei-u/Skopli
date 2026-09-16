@@ -6,7 +6,8 @@ Skopli is an AI-assisted email operations dashboard for freelancers and solo con
 
 - React + Vite dashboard frontend.
 - FastAPI backend API.
-- Cookie-based authentication with expiring sessions.
+- Supabase Auth for account credentials and user identity.
+- Cookie-based sessions containing Supabase access tokens.
 - Per-user requests, drafts, escalations, and billable-work data.
 - Mock inbox and calendar fixtures for local development.
 - Optional live IMAP inbox processing.
@@ -34,7 +35,7 @@ Skopli is an AI-assisted email operations dashboard for freelancers and solo con
 │   ├── app/live_clients/     IMAP email integration
 │   ├── fixtures/              Mock inbox and calendar data
 │   └── requirements.txt       Python dependencies
-├── render.yaml               Render backend deployment definition
+├── render.yaml               Render backend and PostgreSQL definition
 ├── DEPLOYMENT.md             Vercel and Render deployment guide
 └── package.json              Root development scripts
 ```
@@ -105,7 +106,9 @@ Skopli has two separate credential systems:
 
 ### Skopli account credentials
 
-Account passwords are hashed with a per-user salt and stored in the backend database. Plain passwords are not returned to the frontend. Successful login creates an expiring HttpOnly session cookie.
+When `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured, Supabase Auth stores the account email, password authentication data, and user metadata. The backend never stores the user's plain password. Successful login creates an HttpOnly cookie containing the Supabase access token.
+
+If those Supabase variables are absent, local development falls back to the legacy SQLite account tables.
 
 Private API routes require that authenticated session. Logout revokes the session.
 
@@ -209,7 +212,9 @@ See [DEPLOYMENT.md](DEPLOYMENT.md) for the full deployment checklist.
 
 ## Storage considerations
 
-The current backend uses SQLite at `backend/data/skopli.db`. This is suitable for local development and a single-instance prototype. For durable production data, use managed PostgreSQL or attach persistent storage to the backend deployment before scaling or relying on data surviving redeployments.
+The backend uses SQLite locally when `DATABASE_URL` is not set. In production, Render supplies `DATABASE_URL` from the managed `skopli-db` PostgreSQL database defined in `render.yaml`. Supabase stores account credentials and user identity separately; PostgreSQL stores Skopli operational data.
+
+The current PostgreSQL setup creates a fresh production database. Existing accounts and records in `backend/data/skopli.db` are not copied automatically. If the local database contains important data, export and migrate it before switching production traffic.
 
 ## Security notes
 

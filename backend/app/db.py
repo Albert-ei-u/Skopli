@@ -6,11 +6,59 @@ import uuid
 import secrets
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+if DATABASE_URL:
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError as exc:
+        raise RuntimeError("DATABASE_URL is set but psycopg is not installed.") from exc
+
+    class _PostgresCursor:
+        def __init__(self, cursor):
+            self._cursor = cursor
+
+        def execute(self, sql, params=()):
+            sql = sql.replace("?", "%s").replace("INSERT OR IGNORE", "INSERT")
+            if sql.lstrip().upper().startswith("INSERT INTO"):
+                sql = f"{sql} ON CONFLICT DO NOTHING"
+            return self._cursor.execute(sql, params)
+
+        def fetchone(self):
+            return self._cursor.fetchone()
+
+        def fetchall(self):
+            return self._cursor.fetchall()
+
+    class _PostgresConnection:
+        def __init__(self):
+            self._connection = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+        def execute(self, sql, params=()):
+            cursor = _PostgresCursor(self._connection.cursor())
+            cursor.execute(sql, params)
+            return cursor
+
+        def cursor(self):
+            return _PostgresCursor(self._connection.cursor())
+
+        def commit(self):
+            self._connection.commit()
+
+        def close(self):
+            self._connection.close()
 
 DB_FILE = Path(__file__).parent.parent / "data" / "skopli.db"
 DEFAULT_SCOPE = "system"
 
 def get_connection():
+    if DATABASE_URL:
+        return _PostgresConnection()
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_FILE)
     conn.row_factory = sqlite3.Row
@@ -53,7 +101,7 @@ def init_db():
     """)
     try:
         cursor.execute("ALTER TABLE tokens ADD COLUMN expires_at TIMESTAMP")
-    except sqlite3.OperationalError:
+    except Exception:
         pass
     
     # 3. requests
@@ -128,7 +176,7 @@ def init_db():
     for table in ("requests", "escalations", "drafts", "deliverables", "invoices"):
         try:
             cursor.execute(f"ALTER TABLE {table} ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT 'system'")
-        except sqlite3.OperationalError:
+        except Exception:
             pass
     
     conn.commit()

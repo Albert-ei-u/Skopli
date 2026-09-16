@@ -9,12 +9,12 @@ from pathlib import Path
 
 from app.agent.core import process_cycle
 from app.state import load_state, save_state, set_current_user, reset_current_user, current_user_id
-from app.db import init_db, revoke_token
+from app.db import init_db
 from app.schemas import (
     RequestItem, EscalationFlag, DraftInvoice, DeliverableLogEntry,
     UserSignup, UserLogin, UserResponse, AuthResponse
 )
-from app.auth import signup_user, login_user, get_user_by_token
+from app.auth import signup_user, login_user, get_user_by_token, logout_user
 from app.live_clients.email_client import get_credentials, test_email_connection
 
 app = FastAPI(title="Skopli Agent API")
@@ -79,9 +79,9 @@ def login(req: UserLogin, response: Response):
 @app.post("/auth/logout")
 def logout(response: Response, authorization: Optional[str] = Header(None), session: Optional[str] = Cookie(None)):
     if authorization and authorization.startswith("Bearer "):
-        revoke_token(authorization[7:].strip())
+        logout_user(authorization[7:].strip())
     elif session:
-        revoke_token(session)
+        logout_user(session)
     response.delete_cookie("skopli_session", path="/")
     return {"status": "signed_out"}
 
