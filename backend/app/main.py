@@ -22,7 +22,12 @@ SESSION_MAX_AGE = 7 * 24 * 60 * 60
 COOKIE_SECURE = os.getenv("ENVIRONMENT", "development").lower() == "production"
 COOKIE_SAMESITE = "none" if COOKIE_SECURE else "lax"
 
+AUTH_DISABLED = os.getenv("AUTH_DISABLED", "true").lower() == "true"
+DEMO_USER = {"user_id": "demo-user", "email": "demo@skopli.local", "name": "Demo User"}
+
 def get_current_user(authorization: Optional[str] = Header(None), session: Optional[str] = Cookie(None)):
+    if AUTH_DISABLED:
+        return DEMO_USER
     authorization = authorization or (f"Bearer {session}" if session else None)
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Authentication required.")

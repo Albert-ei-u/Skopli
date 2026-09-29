@@ -93,7 +93,8 @@ function SettingsView({ showToast }) {
 }
 
 export default function App() {
-  const [currentUser, setCurrentUser] = useState(() => { try { return JSON.parse(localStorage.getItem('skopli_user')) || null } catch { return null } })
+  // Auth temporarily disabled: always use a demo user
+  const [currentUser, setCurrentUser] = useState({ user_id: 'demo-user', email: 'demo@skopli.local', name: 'Demo User' })
   const [view, setView] = useState('inbox')
   const [requests, setRequests] = useState([])
   const [escalations, setEscalations] = useState([])
@@ -106,7 +107,7 @@ export default function App() {
 
   const showToast = (message, type = 'success') => { setToast({ message, type }); setTimeout(() => setToast(null), 4000) }
   const refreshData = useCallback(async () => { try { const [reqs, escs, drts] = await Promise.all([api.get('/requests'), api.get('/escalations'), api.get('/drafts')]); setRequests(reqs); setEscalations(escs); setDrafts(drts); setSelected((current) => current ? reqs.find((item) => item.request_id === current.request_id) || current : reqs[0] || null) } catch { showToast('Your session may have expired. Please sign in again.', 'error') } finally { setLoading(false) } }, [])
-  useEffect(() => { if (!currentUser) return; api.get('/auth/me').then(refreshData).catch(() => { localStorage.removeItem('skopli_user'); setCurrentUser(null); setLoading(false) }) }, [currentUser, refreshData])
+  useEffect(() => { if (!currentUser) return; refreshData() }, [currentUser, refreshData])
 
   const grouped = useMemo(() => ({ attention: requests.filter((r) => escalations.some((e) => e.related_request_id === r.request_id)), open: requests.filter((r) => !escalations.some((e) => e.related_request_id === r.request_id) && r.status !== 'resolved'), completed: requests.filter((r) => r.status === 'resolved' || r.status === 'drafted') }), [requests, escalations])
   const visibleEmails = useMemo(() => { const source = view === 'attention' ? grouped.attention : view === 'drafts' ? requests.filter((r) => r.status === 'drafted') : view === 'activity' ? requests : requests; return source.filter((item) => `${item.client_name} ${item.summary} ${item.type}`.toLowerCase().includes(search.toLowerCase())) }, [view, requests, search, grouped])
