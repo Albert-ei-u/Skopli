@@ -107,11 +107,12 @@ def run_cycle(user: Dict[str, Any] = Depends(get_current_user)):
         raise HTTPException(status_code=409, detail="A cycle is already running. Wait for it to finish.")
     context_token = set_current_user(user["user_id"])
     try:
-        actions = process_cycle(user_id=user["user_id"])
+        stats = {}
+        actions = process_cycle(user_id=user["user_id"], stats=stats)
     finally:
         reset_current_user(context_token)
         lock.release()
-    return {"status": "success", "actions_taken": actions}
+    return {"status": "success", "actions_taken": actions, "skipped": stats}
 
 @app.get("/requests", response_model=List[RequestItem])
 def get_requests(user: Dict[str, Any] = Depends(get_current_user)):

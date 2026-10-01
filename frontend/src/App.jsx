@@ -605,7 +605,9 @@ export default function App() {
       const result = await api.post('/cycles/run')
       const n = result.actions_taken?.length || 0
       const extras = result.actions_taken?.filter((a) => a.scope_verdict === 'out_of_scope').length || 0
-      showToast(n ? `Checked ${plural(n, 'email')}${extras ? ` · caught ${plural(extras, 'billable extra')}` : ''}.` : 'No new client email.')
+      const skipped = (result.skipped?.not_clients || 0) + (result.skipped?.newsletters || 0)
+      const skippedNote = skipped ? ` Skipped ${skipped} from non-clients.` : ''
+      showToast(n ? `Checked ${plural(n, 'client email')}${extras ? ` · caught ${plural(extras, 'billable extra')}` : ''}.${skippedNote}` : `No new client email.${skippedNote}`)
       await refreshData()
     } catch (e) { showToast(e.message || 'Could not check the inbox.', 'error') } finally { setRunning(false) }
   }

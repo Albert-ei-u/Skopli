@@ -7,7 +7,7 @@ import time
 from email.message import EmailMessage
 from email.utils import formatdate
 from email.header import decode_header, make_header
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 
 def get_credentials():
@@ -17,53 +17,68 @@ def get_credentials():
         os.environ.get("IMAP_SERVER", "imap.gmail.com")
     )
 
-def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = None, imap_url: str = "imap.gmail.com") -> List[Dict]:
-    # Fall back to env credentials if not provided (backwards compat)
+MAX_EMAILS_PER_CHECK = 10
+LOOKBACK_DAYS = 14
+
+def _message_key(msg, uid: str) -> str:
+    """Stable id for de-duplication: the Message-ID header, or the IMAP UID as a fallback."""
+    return (msg.get("Message-ID") or "").strip() or f"uid:{uid}"
+
+def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = None, imap_url: str = "imap.gmail.com",
+                             already_seen: Optional[set] = None, limit: int = MAX_EMAILS_PER_CHECK) -> List[Dict]:
+    """Return up to `limit` new unread emails, newest first, WITHOUT marking them as read.
+
+    The mailbox is opened read-only and messages are fetched with BODY.PEEK, so the
+    user's inbox looks exactly as it did before. `already_seen` holds message keys
+    Skopli handled on earlier checks; those are skipped.
+    """
     if not user or not pwd:
         user, pwd, imap_url = get_credentials()
     if not user or not pwd:
         return []
-    
+    already_seen = already_seen or set()
+
     try:
         mail = imaplib.IMAP4_SSL(imap_url)
         mail.login(user, pwd)
-        mail.select('inbox')
-        
-        # Search for unread emails
-        status, response = mail.search(None, 'UNSEEN')
-        email_ids = response[0].split()
-        
-        # Limit to the 5 most recent unread emails so we don't process the whole inbox!
-        email_ids = email_ids[-5:]
-        
+        mail.select('inbox', readonly=True)
+
+        since = (datetime.utcnow() - timedelta(days=LOOKBACK_DAYS)).strftime("%d-%b-%Y")
+        status, response = mail.uid('search', None, 'UNSEEN', 'SINCE', since)
+        uids = list(reversed(response[0].split()))  # newest first
+
         parsed_emails = []
-        
-        for e_id in email_ids:
-            status, data = mail.fetch(e_id, '(RFC822)')
-            raw_email = data[0][1]
-            msg = email.message_from_bytes(raw_email)
-            
+        for uid in uids:
+            if len(parsed_emails) >= limit:
+                break
+            # Headers first (cheap) so already-handled mail is skipped without downloading bodies.
+            status, data = mail.uid('fetch', uid, '(BODY.PEEK[HEADER])')
+            if not data or not isinstance(data[0], tuple):
+                continue
+            key = _message_key(email.message_from_bytes(data[0][1]), uid.decode())
+            if key in already_seen:
+                continue
+
+            status, data = mail.uid('fetch', uid, '(BODY.PEEK[])')
+            msg = email.message_from_bytes(data[0][1])
             subject = _decode(msg.get('Subject')) or 'No Subject'
             sender = _decode(msg.get('From')) or 'Unknown Sender'
             date = msg.get('Date', datetime.utcnow().isoformat())
-            
+
             body = ""
             if msg.is_multipart():
                 for part in msg.walk():
-                    content_type = part.get_content_type()
-                    content_disposition = str(part.get("Content-Disposition"))
-                    
-                    if content_type == "text/plain" and "attachment" not in content_disposition:
+                    if part.get_content_type() == "text/plain" and "attachment" not in str(part.get("Content-Disposition")):
                         payload = part.get_payload(decode=True)
                         if payload:
-                            body += payload.decode("utf-8", errors="replace")
+                            body += payload.decode(part.get_content_charset() or "utf-8", errors="replace")
             else:
                 payload = msg.get_payload(decode=True)
                 if payload:
-                    body = payload.decode("utf-8", errors="replace")
-                
+                    body = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+
             parsed_emails.append({
-                "id": e_id.decode(), # We use IMAP uid as id
+                "id": key,
                 "client": sender,
                 "subject": subject,
                 "body": body.strip(),
@@ -71,10 +86,7 @@ def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = No
                 "processed": False,
                 "bulk": is_bulk_mail(msg, sender),
             })
-            
-            # Note: Fetching marks it as SEEN automatically in IMAP.
-            
-        mail.close()
+
         mail.logout()
         return parsed_emails
     except Exception as e:

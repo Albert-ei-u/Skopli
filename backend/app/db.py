@@ -207,6 +207,16 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     """)
+    # 9. seen_emails: messages already handled (processed or skipped), so a check never repeats one
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS seen_emails (
+        owner_user_id TEXT NOT NULL,
+        message_key TEXT NOT NULL,
+        outcome TEXT,
+        seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (owner_user_id, message_key)
+    )
+    """)
     conn.commit()
 
     for table in ("requests", "escalations", "drafts", "deliverables", "invoices"):
@@ -407,7 +417,7 @@ def save_all_state(state: Dict[str, Any], user_id: str = DEFAULT_SCOPE):
 
 def reset_db_to_demo(user_id: str = DEFAULT_SCOPE):
     conn = get_connection()
-    for table in ("requests", "escalations", "drafts", "deliverables"):
+    for table in ("requests", "escalations", "drafts", "deliverables", "seen_emails"):
         conn.execute(f"DELETE FROM {table} WHERE owner_user_id = ?", (user_id,))
     conn.commit()
     conn.close()
@@ -451,5 +461,18 @@ def delete_client(user_id: str, client_id: str) -> bool:
 def increment_revisions_used(user_id: str, client_id: str):
     conn = get_connection()
     conn.execute("UPDATE clients SET revisions_used = COALESCE(revisions_used, 0) + 1 WHERE owner_user_id = ? AND client_id = ?", (user_id, client_id))
+    conn.commit()
+    conn.close()
+
+# --- Seen emails ---
+def get_seen_keys(user_id: str) -> set:
+    conn = get_connection()
+    rows = conn.execute("SELECT message_key FROM seen_emails WHERE owner_user_id = ?", (user_id,)).fetchall()
+    conn.close()
+    return {r["message_key"] for r in rows}
+
+def mark_seen(user_id: str, message_key: str, outcome: str):
+    conn = get_connection()
+    conn.execute("INSERT OR IGNORE INTO seen_emails (owner_user_id, message_key, outcome) VALUES (?, ?, ?)", (user_id, message_key, outcome))
     conn.commit()
     conn.close()

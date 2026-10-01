@@ -16,7 +16,7 @@ except ImportError:
 from app.agent.system_prompt import SYSTEM_PROMPT
 from app.agent import tools
 from app import scope
-from app.db import list_clients, increment_revisions_used
+from app.db import list_clients, increment_revisions_used, get_seen_keys, mark_seen
 from app.schemas import RequestItem, RequestType
 from app.state import load_state, save_state, current_user_id
 from app.mock_data.inbox_client import fetch_unprocessed_emails, mark_as_processed
@@ -284,7 +284,7 @@ def categorize_request_type(email: Dict) -> RequestType:
     return RequestType.new_task
 
 
-def process_cycle(email_address: str = None, app_password: str = None, user_id: str = None):
+def process_cycle(email_address: str = None, app_password: str = None, user_id: str = None, stats: Optional[Dict] = None):
     user_id = user_id or current_user_id()
     agent = MultiProviderAgent()
     clients = list_clients(user_id)
@@ -296,19 +296,23 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
     if live_mode:
         print(f"[Live Mode] Fetching live unread emails for {live_user}...")
         from app.live_clients.email_client import fetch_live_unread_emails
-        emails = fetch_live_unread_emails(user=live_user, pwd=live_pwd)
+        emails = fetch_live_unread_emails(user=live_user, pwd=live_pwd, imap_url=os.environ.get("IMAP_SERVER", "imap.gmail.com"), already_seen=get_seen_keys(user_id))
     else:
         emails = fetch_unprocessed_emails()
 
     actions_taken = []
-    skipped = 0
+    skipped = {"newsletters": 0, "not_clients": 0}
     for email in emails:
         sender = email.get("client", "Unknown")
         client = scope.match_client(clients, sender, sender)
-        if email.get("bulk") and not client:
-            # Newsletters and notifications from non-clients are not requests; leave them alone.
-            skipped += 1
-            if not live_mode:
+        if not client:
+            # Only client email is Skopli's business. Newsletters, notifications and mail from
+            # anyone who isn't a client are left untouched (and stay unread in the mailbox).
+            reason = "newsletters" if email.get("bulk") else "not_clients"
+            skipped[reason] += 1
+            if live_mode:
+                mark_seen(user_id, email["id"], f"skipped:{reason}")
+            else:
                 mark_as_processed(email["id"])
             continue
         client_name = client["name"] if client else (parseaddr(sender)[0] or parseaddr(sender)[1] or sender)
@@ -330,9 +334,11 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
             client["revisions_used"] = int(client.get("revisions_used") or 0) + 1
 
         actions_taken.append({"email_id": email["id"], "subject": email["subject"], "client": client_name, "scope_verdict": final.get("scope_verdict"), "action": action})
-        if not live_mode:
+        if live_mode:
+            mark_seen(user_id, email["id"], "processed")
+        else:
             mark_as_processed(email["id"])
 
-    if skipped:
-        print(f"[Cycle] Skipped {skipped} newsletters/notifications from non-clients.")
+    if stats is not None:
+        stats.update(skipped)
     return actions_taken
