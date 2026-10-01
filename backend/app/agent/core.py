@@ -1,305 +1,338 @@
 import os
+import re
 import json
 import uuid
-import time
 import random
-from typing import Dict, Any, List
+from datetime import datetime, timedelta
+from email.utils import parseaddr, parsedate_to_datetime
+from typing import Dict, Any, Optional
 from dotenv import load_dotenv
 
-# SDK Imports
 try:
     from groq import Groq
-    import groq
 except ImportError:
     Groq = None
-    
-import warnings
-warnings.filterwarnings("ignore", message="All support for the `google.generativeai` package has ended")
-
-# Legacy google.generativeai replaced by Strands SDK (strands.models.gemini.GeminiModel)
-genai = None
 
 from app.agent.system_prompt import SYSTEM_PROMPT
 from app.agent import tools
-from app.schemas import RequestItem, RequestType, RequestStatus
-from app.state import load_state, save_state
+from app import scope
+from app.db import list_clients, increment_revisions_used
+from app.schemas import RequestItem, RequestType
+from app.state import load_state, save_state, current_user_id
 from app.mock_data.inbox_client import fetch_unprocessed_emails, mark_as_processed
 
 load_dotenv()
 
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "45"))
+MAX_KEYS_PER_PROVIDER = 3
+NETWORK_ERRORS = ("exceeded your current quota", "resource_exhausted", "getaddrinfo", "connection error", "connection attempts failed", "connecterror", "timed out", "timeout")
+
+# One definition of every tool, shared by the Groq and Gemini paths.
+TOOL_SPECS = {
+    "draft_reply": {
+        "description": "Draft a reply for work that is in scope, or an answer to a question. Never for payment emails.",
+        "properties": {
+            "reply_body": {"type": "string"},
+            "scope_verdict": {"type": "string", "enum": ["in_scope", "not_applicable"], "description": "in_scope if the request is covered by the client scope; not_applicable for questions or non-work emails."},
+            "contract_reference": {"type": "string", "description": "The scope line that covers the request, if any."},
+        },
+        "required": ["reply_body", "scope_verdict"],
+    },
+    "flag_out_of_scope": {
+        "description": "The request is NOT covered by the client scope (excluded, beyond agreed quantity, or revisions used up). Records it as billable extra work and drafts a friendly change-order reply.",
+        "properties": {
+            "reason": {"type": "string", "description": "One sentence: why this is out of scope."},
+            "contract_reference": {"type": "string", "description": "The exact scope line this conflicts with."},
+            "estimated_hours": {"type": "number", "description": "Realistic hour estimate for the extra work."},
+            "reply_body": {"type": "string", "description": "Polite reply offering to do it as a paid add-on and quoting the estimate."},
+        },
+        "required": ["reason", "contract_reference", "estimated_hours", "reply_body"],
+    },
+    "escalate_to_human": {
+        "description": "Ask the freelancer to decide. Use for payments, and for scope you cannot judge from the client scope.",
+        "properties": {
+            "reason": {"type": "string"},
+            "human_prompt": {"type": "string", "description": "A specific yes/no or either/or question quoting the request and the relevant scope line."},
+            "urgency": {"type": "string", "enum": ["normal", "high", "urgent"]},
+        },
+        "required": ["reason", "human_prompt"],
+    },
+    "check_calendar_and_propose": {
+        "description": "Check the calendar for a requested meeting slot and draft a reply.",
+        "properties": {
+            "requested_date": {"type": "string", "description": "YYYY-MM-DD"},
+            "requested_time": {"type": "string", "description": "HH:MM (24h)"},
+            "alternative_time": {"type": "string", "description": "HH:MM (24h)"},
+        },
+        "required": ["requested_date", "requested_time", "alternative_time"],
+    },
+    "log_billable_work": {
+        "description": "Log hours for work the client confirms was completed.",
+        "properties": {"description": {"type": "string"}, "hours": {"type": "number"}},
+        "required": ["description", "hours"],
+    },
+}
+
+
+class EmailContext:
+    def __init__(self, email: Dict, request_id: str, client_name: str, client: Optional[Dict], check: Dict):
+        self.email, self.request_id, self.client_name, self.client, self.check = email, request_id, client_name, client, check
+
+    @property
+    def first_name(self) -> str:
+        display = parseaddr(self.email.get("client", ""))[0]
+        return display.split()[0] if display and "@" not in display else ""
+
+
 class MultiProviderAgent:
     def __init__(self):
-        self.groq_keys = [k for k in os.environ.get("GROQ_API_KEYS", "").split(",") if k.strip()]
-        self.gemini_keys = [k for k in os.environ.get("GEMINI_API_KEYS", "").split(",") if k.strip()]
-        
-        # Define Groq Tool Schema (OpenAI format)
-        self.groq_tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "draft_reply",
-                    "description": "Drafts a reply to an email.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "reply_body": {"type": "string"}
-                        },
-                        "required": ["reply_body"]
-                    }
-                }
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "escalate_to_human",
-                    "description": "Escalates a request to a human.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "reason": {"type": "string"},
-                            "human_prompt": {"type": "string"}
-                        },
-                        "required": ["reason", "human_prompt"]
-                    }
-                }
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "check_calendar_and_propose",
-                    "description": "Checks for a calendar conflict and drafts a reply.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "requested_date": {"type": "string", "description": "YYYY-MM-DD"},
-                            "requested_time": {"type": "string", "description": "HH:MM"},
-                            "alternative_time": {"type": "string", "description": "HH:MM"}
-                        },
-                        "required": ["requested_date", "requested_time", "alternative_time"]
-                    }
-                }
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "log_billable_work",
-                    "description": "Logs billable work.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "description": {"type": "string"},
-                            "hours": {"type": "number"}
-                        },
-                        "required": ["description", "hours"]
-                    }
-                }
-            }
-        ]
+        self.groq_keys = [k.strip() for k in os.environ.get("GROQ_API_KEYS", "").split(",") if k.strip() and "xxx" not in k]
+        self.gemini_keys = [k.strip() for k in os.environ.get("GEMINI_API_KEYS", "").split(",") if k.strip() and "xxx" not in k]
+        self.unreachable = set()
 
-    def process_email(self, email: Dict, request_id: str, client_name: str) -> str:
-        prompt = f"Email ID: {email['id']}\nClient: {client_name}\nSubject: {email['subject']}\nBody: {email['body']}\nDate: {email['date']}"
-        
-        # 1. Attempt Gemini via Strands SDK first
-        if self.gemini_keys:
-            random.shuffle(self.gemini_keys)
-            for key in self.gemini_keys:
-                try:
-                    return self._call_gemini(key, prompt, request_id, client_name)
-                except Exception as e:
-                    print(f"[Fallback Log] Gemini key {key[:5]}... failed: {str(e)[:50]}. Rotating...")
-                    continue
-                    
-        # 2. Attempt Groq Fallback
-        if Groq and self.groq_keys:
-            random.shuffle(self.groq_keys)
-            for key in self.groq_keys:
-                try:
-                    return self._call_groq(key, prompt, request_id, client_name)
-                except Exception as e: # Catch rate limits and auth errors
-                    print(f"[Fallback Log] Groq key {key[:5]}... failed: {str(e)[:50]}. Rotating...")
-                    continue
+    def process_email(self, ctx: EmailContext, req_type: RequestType) -> str:
+        # Payments always go to the human; no model gets to decide on money.
+        if req_type == RequestType.payment:
+            return self._execute_tool("escalate_to_human", {
+                "reason": "Payment", "urgency": "urgent",
+                "human_prompt": f"{ctx.client_name} wrote about payment: “{ctx.email['subject']}”. How do you want to respond?",
+            }, ctx)
 
-        # 3. Final Safety Net: Mock Fallback
-        print("[Fallback Log] All APIs exhausted or missing dependencies. Using static mock routing.")
-        return self._mock_llm_routing(email, request_id, client_name)
-
-    def _call_groq(self, key: str, prompt: str, request_id: str, client_name: str) -> str:
-        client = Groq(api_key=key)
-        response = client.chat.completions.create(
-            model="llama3-70b-8192",
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt}
-            ],
-            tools=self.groq_tools,
-            tool_choice="auto",
-            max_tokens=1000
+        prompt = (
+            f"{scope.scope_context(ctx.client)}\n"
+            f"RULE PRE-CHECK: {ctx.check['verdict']} — {ctx.check['reason']}\n\n"
+            f"EMAIL\nFrom: {ctx.email.get('client')}\nClient: {ctx.client_name}\nSubject: {ctx.email['subject']}\n"
+            f"Date: {ctx.email.get('date')}\nBody:\n{ctx.email.get('body', '')}"
         )
-        
-        message = response.choices[0].message
-        if message.tool_calls:
-            tool_call = message.tool_calls[0]
-            kwargs = json.loads(tool_call.function.arguments)
-            return self._execute_tool(tool_call.function.name, kwargs, request_id, client_name)
-            
-        return "No tool called by Groq."
+        for provider, keys, call in (("Gemini", self.gemini_keys, self._call_gemini), ("Groq", self.groq_keys if Groq else [], self._call_groq)):
+            if provider in self.unreachable:
+                continue
+            random.shuffle(keys)
+            for key in keys[:MAX_KEYS_PER_PROVIDER]:
+                try:
+                    result = call(key, prompt, ctx)
+                    if result:
+                        return result
+                except Exception as e:
+                    message = str(e)
+                    print(f"[Fallback Log] {provider} key {key[:5]}... failed: {message[:80]}")
+                    if any(m in message.lower() for m in NETWORK_ERRORS):
+                        # Network or quota failures won't be fixed by another key; skip this provider for the rest of the cycle.
+                        self.unreachable.add(provider)
+                        break
+        print("[Fallback Log] No LLM available. Using rule-based scope routing.")
+        return self._rule_routing(ctx, req_type)
 
-    def _call_gemini(self, key: str, prompt: str, request_id: str, client_name: str) -> str:
+    def _call_groq(self, key: str, prompt: str, ctx: EmailContext) -> Optional[str]:
+        client = Groq(api_key=key, timeout=LLM_TIMEOUT_SECONDS, max_retries=1)
+        response = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
+            tools=[{"type": "function", "function": {"name": n, "description": s["description"], "parameters": {"type": "object", "properties": s["properties"], "required": s["required"]}}} for n, s in TOOL_SPECS.items()],
+            tool_choice="required",
+            max_tokens=1200,
+        )
+        calls = response.choices[0].message.tool_calls
+        if not calls:
+            return None
+        return self._execute_tool(calls[0].function.name, json.loads(calls[0].function.arguments), ctx)
+
+    def _call_gemini(self, key: str, prompt: str, ctx: EmailContext) -> Optional[str]:
         from strands import Agent, tool
         from strands.models.gemini import GeminiModel
-        from strands.types.exceptions import ModelThrottledException
-        
-        # 1. Adapt our backend tools to the Strands SDK format
-        @tool(name="draft_reply", description="Drafts a reply to an email.")
-        def strands_draft_reply(reply_body: str) -> str:
-            return self._execute_tool("draft_reply", {"reply_body": reply_body}, request_id, client_name)
 
-        @tool(name="escalate_to_human", description="Escalates a request to a human.")
-        def strands_escalate(reason: str, human_prompt: str) -> str:
-            return self._execute_tool("escalate_to_human", {"reason": reason, "human_prompt": human_prompt}, request_id, client_name)
-            
-        @tool(name="check_calendar_and_propose", description="Checks for a calendar conflict and drafts a reply.")
-        def strands_calendar(requested_date: str, requested_time: str, alternative_time: str) -> str:
-            return self._execute_tool("check_calendar_and_propose", {"requested_date": requested_date, "requested_time": requested_time, "alternative_time": alternative_time}, request_id, client_name)
-            
-        @tool(name="log_billable_work", description="Logs billable work.")
-        def strands_log(description: str, hours: float) -> str:
-            return self._execute_tool("log_billable_work", {"description": description, "hours": hours}, request_id, client_name)
+        results = []
 
-        # 2. Instantiate the Strands Native Gemini Model
-        model = GeminiModel(
-            model_id="gemini-1.5-flash",
-            client_args={"api_key": key}
-        )
-        
-        # 3. Create the Strands Agent
+        @tool(name="draft_reply", description=TOOL_SPECS["draft_reply"]["description"])
+        def t_draft(reply_body: str, scope_verdict: str = "not_applicable", contract_reference: str = "") -> str:
+            results.append(self._execute_tool("draft_reply", {"reply_body": reply_body, "scope_verdict": scope_verdict, "contract_reference": contract_reference}, ctx))
+            return results[-1]
+
+        @tool(name="flag_out_of_scope", description=TOOL_SPECS["flag_out_of_scope"]["description"])
+        def t_flag(reason: str, contract_reference: str, estimated_hours: float, reply_body: str) -> str:
+            results.append(self._execute_tool("flag_out_of_scope", {"reason": reason, "contract_reference": contract_reference, "estimated_hours": estimated_hours, "reply_body": reply_body}, ctx))
+            return results[-1]
+
+        @tool(name="escalate_to_human", description=TOOL_SPECS["escalate_to_human"]["description"])
+        def t_escalate(reason: str, human_prompt: str, urgency: str = "normal") -> str:
+            results.append(self._execute_tool("escalate_to_human", {"reason": reason, "human_prompt": human_prompt, "urgency": urgency}, ctx))
+            return results[-1]
+
+        @tool(name="check_calendar_and_propose", description=TOOL_SPECS["check_calendar_and_propose"]["description"])
+        def t_calendar(requested_date: str, requested_time: str, alternative_time: str) -> str:
+            results.append(self._execute_tool("check_calendar_and_propose", {"requested_date": requested_date, "requested_time": requested_time, "alternative_time": alternative_time}, ctx))
+            return results[-1]
+
+        @tool(name="log_billable_work", description=TOOL_SPECS["log_billable_work"]["description"])
+        def t_log(description: str, hours: float) -> str:
+            results.append(self._execute_tool("log_billable_work", {"description": description, "hours": hours}, ctx))
+            return results[-1]
+
         agent = Agent(
-            model=model,
+            model=GeminiModel(model_id=GEMINI_MODEL, client_args={"api_key": key, "http_options": {"timeout": int(LLM_TIMEOUT_SECONDS * 1000)}}),
             system_prompt=SYSTEM_PROMPT,
-            tools=[strands_draft_reply, strands_escalate, strands_calendar, strands_log]
+            tools=[t_draft, t_flag, t_escalate, t_calendar, t_log],
+            callback_handler=None,
+            retry_strategy=None,  # one attempt; we rotate keys/providers ourselves instead of sleeping
         )
-        
-        try:
-            # 4. Invoke the Strands Event Loop natively
-            result = agent.invoke(prompt)
-            # Find what tools were called to return the correct text for the log
-            # But the agent will just return its final text. The tool execution happens natively!
-            # Since the Strands event loop runs our tool, our DB is already updated by the tool!
-            # We just return the Agent's final response string.
-            return result.output or "Processed by Strands Agent."
-        except Exception as e:
-            # Catch Strands throttling exceptions to trigger our Fallback Router
-            raise Exception(str(e))
-    def _execute_tool(self, name: str, kwargs: Dict, request_id: str, client_name: str) -> str:
-        # Gemini passes function names natively, Groq uses string matching.
-        # Ensure we always pass the hidden context args (request_id, client_name)
+        agent(prompt)
+        return results[0] if results else None
+
+    def _execute_tool(self, name: str, kwargs: Dict, ctx: EmailContext) -> str:
+        rid, cname = ctx.request_id, ctx.client_name
         if name == "draft_reply":
-            # Groq might omit request_id since it's not in the prompt schema, we inject it.
-            return tools.draft_reply(request_id=request_id, client_name=client_name, reply_body=kwargs.get("reply_body", ""))
-        elif name == "escalate_to_human":
-            return tools.escalate_to_human(
-                request_id=request_id,
-                reason=kwargs.get("reason", "Unknown"),
-                human_prompt=kwargs.get("human_prompt", ""),
-                urgency=kwargs.get("urgency", "normal"),
-                email_summary=kwargs.get("email_summary", "")
-            )
-        elif name == "check_calendar_and_propose":
-            return tools.check_calendar_and_propose(request_id=request_id, requested_date=kwargs.get("requested_date", ""), requested_time=kwargs.get("requested_time", ""), alternative_time=kwargs.get("alternative_time", ""))
-        elif name == "log_billable_work":
-            return tools.log_billable_work(request_id=request_id, client_name=client_name, description=kwargs.get("description", ""), hours=kwargs.get("hours", 0.0))
+            verdict = kwargs.get("scope_verdict")
+            if verdict == "in_scope":
+                tools.set_scope(rid, scope.IN_SCOPE, ctx.check["reason"] if ctx.check["verdict"] == scope.IN_SCOPE else "Covered by the agreed scope.", kwargs.get("contract_reference") or ctx.check.get("contract_ref"))
+            return tools.draft_reply(rid, cname, kwargs.get("reply_body", ""))
+        if name == "flag_out_of_scope":
+            return tools.flag_out_of_scope(rid, cname, kwargs.get("reason", ""), kwargs.get("contract_reference", ""), kwargs.get("reply_body", ""),
+                                           kwargs.get("estimated_hours"), float((ctx.client or {}).get("hourly_rate") or 0) or None)
+        if name == "escalate_to_human":
+            if ctx.check["verdict"] in (scope.UNCLEAR, scope.NO_SCOPE):
+                tools.set_scope(rid, ctx.check["verdict"], ctx.check["reason"])
+            return tools.escalate_to_human(rid, kwargs.get("reason", "Needs review"), kwargs.get("human_prompt", ""),
+                                           urgency=kwargs.get("urgency", "normal"), email_summary=ctx.email.get("body", "")[:280])
+        if name == "check_calendar_and_propose":
+            return tools.check_calendar_and_propose(rid, kwargs.get("requested_date", ""), kwargs.get("requested_time", ""), kwargs.get("alternative_time", ""), client_name=cname)
+        if name == "log_billable_work":
+            return tools.log_billable_work(rid, cname, kwargs.get("description", ""), float(kwargs.get("hours") or 0))
         return f"Unknown tool: {name}"
 
-    def _mock_llm_routing(self, email: Dict, request_id: str, client_name: str) -> str:
-        """Mock router to satisfy CLI harness requirements when APIs fail."""
-        subj = email["subject"].lower()
-        body = email.get("body", "")
-        summary_snippet = (body[:140] + "...") if len(body) > 140 else body
-        if "layout" in subj:
-            return tools.draft_reply(request_id, client_name, "Yes, we can move the hero section.")
-        elif "migration" in subj:
-            return tools.check_calendar_and_propose(request_id, "2026-09-17", "14:00", "15:00")
-        elif "payment" in subj or "invoice" in subj:
-            return tools.escalate_to_human(
-                request_id,
-                "Payment Delay",
-                "Client requested to delay payment by 30 days. Approve?",
-                urgency="urgent",
-                email_summary=summary_snippet or "Client requested payment delay on invoice due to internal shifts."
-            )
-        elif "dashboard" in subj:
-            return tools.escalate_to_human(
-                request_id,
-                "Scope Expansion",
-                "Client asked to add 3 dashboards - in scope or billable extra?",
-                urgency="high",
-                email_summary=summary_snippet or "Client requested 3 extra analytics dashboards under retainer."
-            )
-        elif "security" in subj:
-            return tools.log_billable_work(request_id, client_name, "Security review", 5.0)
-        return tools.escalate_to_human(
-            request_id,
-            "Needs Review",
-            "Needs human review",
-            urgency="normal",
-            email_summary=summary_snippet or email.get("subject", "")
-        )
+    def _rule_routing(self, ctx: EmailContext, req_type: RequestType) -> str:
+        email, check = ctx.email, ctx.check
+        subject, body = email["subject"], email.get("body", "")
+        text = f"{subject} {body}".lower()
+
+        hours = re.search(r"(\d+(?:\.\d+)?)\s*(?:hours?|hrs?)\b", text)
+        if hours and re.search(r"\b(completed|finished|done|delivered)\b", text):
+            return self._execute_tool("log_billable_work", {"description": subject, "hours": float(hours.group(1))}, ctx)
+
+        if req_type == RequestType.scheduling:
+            slot = parse_meeting_slot(body, email.get("date"))
+            if slot:
+                date, time = slot
+                alt = (datetime.strptime(time, "%H:%M") + timedelta(hours=1)).strftime("%H:%M")
+                return self._execute_tool("check_calendar_and_propose", {"requested_date": date, "requested_time": time, "alternative_time": alt}, ctx)
+            return self._execute_tool("escalate_to_human", {"reason": "Scheduling", "human_prompt": f"{ctx.client_name} wants to meet but no clear time was given. When are you free?"}, ctx)
+
+        if check["verdict"] == scope.OUT_OF_SCOPE:
+            reply = scope.change_order_reply(ctx.first_name, ctx.client, subject, check["reason"])
+            return self._execute_tool("flag_out_of_scope", {"reason": check["reason"], "contract_reference": check["contract_ref"], "reply_body": reply}, ctx)
+
+        if check["verdict"] == scope.IN_SCOPE and req_type != RequestType.question:
+            greeting = f"Hi {ctx.first_name}," if ctx.first_name else "Hi,"
+            reply = f"{greeting}\n\nThanks for this. It's covered by our current agreement, so I'll take care of it and follow up once it's done.\n\nBest,"
+            return self._execute_tool("draft_reply", {"reply_body": reply, "scope_verdict": "in_scope", "contract_reference": check["contract_ref"]}, ctx)
+
+        if req_type == RequestType.question:
+            return self._execute_tool("escalate_to_human", {"reason": "Question", "human_prompt": f"{ctx.client_name} asked: “{subject}”. What's the answer?"}, ctx)
+
+        if check["verdict"] == scope.NO_SCOPE:
+            prompt = f"{ctx.client_name} asked: “{subject}”. There's no scope on file for them. Is this in scope or a billable extra? (Add their agreement under Clients so Skopli can decide next time.)"
+        else:
+            prompt = f"{ctx.client_name} asked: “{subject}”. It doesn't clearly match an agreed deliverable. In scope or billable extra?"
+        return self._execute_tool("escalate_to_human", {"reason": "Scope check", "human_prompt": prompt, "urgency": "high"}, ctx)
+
+
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def parse_meeting_slot(body: str, sent: Optional[str]) -> Optional[tuple]:
+    """Find a requested date and time like 'Thursday at 2 PM' or '2026-09-17 14:00'."""
+    text = body.lower()
+    time_match = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", text) or re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", text)
+    if not time_match:
+        return None
+    hour, minute = int(time_match.group(1)), int(time_match.group(2) or 0)
+    meridiem = time_match.group(3) if time_match.re.groups >= 3 else None
+    if meridiem == "pm" and hour < 12:
+        hour += 12
+    if meridiem == "am" and hour == 12:
+        hour = 0
+
+    iso = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+    if iso:
+        return iso.group(1), f"{hour:02d}:{minute:02d}"
+    day = next((d for d in WEEKDAYS if d in text), None)
+    if not day:
+        return None
+    try:
+        base = parsedate_to_datetime(sent) if sent and not sent[:4].isdigit() else datetime.fromisoformat((sent or "").replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        base = datetime.utcnow()
+    ahead = (WEEKDAYS.index(day) - base.weekday()) % 7 or 7
+    if "next week" in text and base.weekday() + ahead <= 6:
+        ahead += 7  # the named day is still in the current week
+    return (base + timedelta(days=ahead)).strftime("%Y-%m-%d"), f"{hour:02d}:{minute:02d}"
+
 
 def categorize_request_type(email: Dict) -> RequestType:
-    subj = email["subject"].lower()
-    if "payment" in subj or "invoice" in subj:
+    subject = email["subject"].lower()
+    text = f"{subject} {email.get('body', '')}".lower()
+    if re.search(r"\b(invoice|payment|pay|paid|overdue|refund|billing)\b", text):
         return RequestType.payment
-    elif "chat" in subj or "meet" in subj or "discuss" in subj:
+    if re.search(r"\b(meet|meeting|call|chat|schedule|calendar|zoom|available|free on)\b", subject) or re.search(r"\bare you (free|available)\b", text):
         return RequestType.scheduling
-    elif "layout" in subj or "dashboard" in subj:
+    words = set(re.findall(r"[a-z]+", text))
+    if scope.is_revision_request(text) or words & scope.ADDITION_WORDS:
         return RequestType.scope_change
-    elif "question" in subj:
+    if "?" in text:
         return RequestType.question
     return RequestType.new_task
 
+
 def process_cycle(email_address: str = None, app_password: str = None, user_id: str = None):
+    user_id = user_id or current_user_id()
     agent = MultiProviderAgent()
-    
-    # Per-user credentials take priority; fall back to env for backwards compat
+    clients = list_clients(user_id)
+
     live_user = email_address or os.environ.get("EMAIL_ADDRESS")
     live_pwd = app_password or os.environ.get("EMAIL_APP_PASSWORD")
-    live_mode = bool(live_user and live_pwd)
-    
+    live_mode = bool(live_user and live_pwd and "your_" not in live_user)
+
     if live_mode:
         print(f"[Live Mode] Fetching live unread emails for {live_user}...")
         from app.live_clients.email_client import fetch_live_unread_emails
         emails = fetch_live_unread_emails(user=live_user, pwd=live_pwd)
     else:
         emails = fetch_unprocessed_emails()
-        
+
     actions_taken = []
-    
+    skipped = 0
     for email in emails:
-        state = load_state()
-        req_id = str(uuid.uuid4())
-        client_name = email.get("client", "Unknown")
+        sender = email.get("client", "Unknown")
+        client = scope.match_client(clients, sender, sender)
+        if email.get("bulk") and not client:
+            # Newsletters and notifications from non-clients are not requests; leave them alone.
+            skipped += 1
+            if not live_mode:
+                mark_as_processed(email["id"])
+            continue
+        client_name = client["name"] if client else (parseaddr(sender)[0] or parseaddr(sender)[1] or sender)
         req_type = categorize_request_type(email)
-        
-        req = RequestItem(
-            request_id=req_id,
-            client_name=client_name,
-            source_email_id=email["id"],
-            summary=email["subject"],
-            type=req_type
-        )
-        state["requests"].append(req.model_dump() if hasattr(req, "model_dump") else req.dict())
+        check = scope.rule_check(client, email["subject"], email.get("body", ""))
+
+        state = load_state()
+        req = RequestItem(request_id=str(uuid.uuid4()), client_name=client_name, source_email_id=email["id"], summary=email["subject"], type=req_type).model_dump()
+        req.update({"sender": sender, "body": email.get("body", ""), "client_id": client["client_id"] if client else None, "created_at": datetime.utcnow().isoformat()})
+        state["requests"].append(req)
         save_state(state)
-        
-        action = agent.process_email(email, req_id, client_name)
-        actions_taken.append({
-            "email_id": email["id"],
-            "subject": email["subject"],
-            "action": action
-        })
-        
-        # Only mark as processed in mock mode; IMAP marks live emails as SEEN automatically on fetch
+
+        ctx = EmailContext(email, req["request_id"], client_name, client, check)
+        action = agent.process_email(ctx, req_type)
+
+        final = next((r for r in load_state()["requests"] if r["request_id"] == req["request_id"]), {})
+        if client and check["is_revision"] and final.get("scope_verdict") == scope.IN_SCOPE:
+            increment_revisions_used(user_id, client["client_id"])
+            client["revisions_used"] = int(client.get("revisions_used") or 0) + 1
+
+        actions_taken.append({"email_id": email["id"], "subject": email["subject"], "client": client_name, "scope_verdict": final.get("scope_verdict"), "action": action})
         if not live_mode:
             mark_as_processed(email["id"])
-        
-    return actions_taken
 
+    if skipped:
+        print(f"[Cycle] Skipped {skipped} newsletters/notifications from non-clients.")
+    return actions_taken

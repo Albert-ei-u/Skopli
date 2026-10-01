@@ -1,0 +1,46 @@
+[
+  {
+    "name": "Acme Corp",
+    "contact_emails": "acme.com",
+    "pricing_model": "fixed",
+    "hourly_rate": 95,
+    "project_fee": 6500,
+    "revisions_included": 2,
+    "revisions_used": 2,
+    "deliverables": "Marketing website redesign (homepage + 4 inner pages)\nHomepage layout and hero section design\nResponsive build in Webflow",
+    "exclusions": "Copywriting\nSEO audit\nOngoing maintenance after launch",
+    "notes": "Two revision rounds on the homepage, both already used."
+  },
+  {
+    "name": "Globex",
+    "contact_emails": "globex.com",
+    "pricing_model": "hourly",
+    "hourly_rate": 120,
+    "deliverables": "Database migration from MySQL to PostgreSQL\nWeekly progress calls"
+  },
+  {
+    "name": "Initech",
+    "contact_emails": "initech.com",
+    "pricing_model": "fixed",
+    "project_fee": 4200,
+    "hourly_rate": 110,
+    "deliverables": "Internal reporting tool MVP"
+  },
+  {
+    "name": "Stark Industries",
+    "contact_emails": "stark.com",
+    "pricing_model": "retainer",
+    "hourly_rate": 140,
+    "project_fee": 3000,
+    "revisions_included": 3,
+    "deliverables": "2 analytics dashboards for the sales team\nMonthly data refresh",
+    "exclusions": "Dashboards for other departments\nNew data source integrations"
+  },
+  {
+    "name": "Wayne Enterprises",
+    "contact_emails": "wayne.com",
+    "pricing_model": "hourly",
+    "hourly_rate": 150,
+    "deliverables": "Security review of the customer portal\nPenetration test report"
+  }
+]

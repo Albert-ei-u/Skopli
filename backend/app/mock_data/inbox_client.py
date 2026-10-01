@@ -21,3 +21,14 @@ def mark_as_processed(email_id: str):
             e["processed"] = True
     with open(FIXTURE_FILE, "w") as f:
         json.dump(emails, f, indent=2)
+
+def reset_mock_inbox():
+    """Marks every demo email unprocessed again so the demo can be re-run."""
+    if not FIXTURE_FILE.exists():
+        return
+    with open(FIXTURE_FILE, "r") as f:
+        emails = json.load(f)
+    for e in emails:
+        e["processed"] = False
+    with open(FIXTURE_FILE, "w") as f:
+        json.dump(emails, f, indent=2)

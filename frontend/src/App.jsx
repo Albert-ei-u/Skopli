@@ -1,123 +1,673 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import AuthView from './AuthView'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 
-const api = {
-  get: (path) => fetch(`${API}${path}`, { credentials: 'include' }).then(async (r) => {
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText)
-    return r.json()
-  }),
-  post: (path, body = {}) => fetch(`${API}${path}`, {
-    method: 'POST', credentials: 'include',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-  }).then(async (r) => {
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText)
-    return r.json()
-  }),
-}
+const request = (method) => (path, body) => fetch(`${API}${path}`, {
+  method, credentials: 'include',
+  headers: body ? { 'Content-Type': 'application/json' } : undefined,
+  body: body ? JSON.stringify(body) : undefined,
+}).then(async (r) => {
+  if (!r.ok) {
+    const detail = (await r.json().catch(() => ({}))).detail
+    throw new Error(Array.isArray(detail) ? detail.map((d) => d.msg).join(' ') : detail || r.statusText)
+  }
+  return r.json()
+})
+const api = { get: request('GET'), post: request('POST'), del: request('DELETE') }
 
-const navItems = [
-  { id: 'inbox', label: 'Inbox', icon: '▤' },
-  { id: 'attention', label: 'Needs attention', icon: '◈' },
-  { id: 'drafts', label: 'Draft replies', icon: '✎' },
-  { id: 'activity', label: 'Activity', icon: '◷' },
+// Plans shown on the Billing page. Upgrade buttons open a Stripe Payment Link
+// (or any checkout URL) set in VITE_CHECKOUT_URL_<PLAN>; without one the button is disabled.
+const PLANS = [
+  { id: 'solo', name: 'Solo', price: 19, blurb: 'For freelancers with a few active clients.', features: ['Up to 5 clients', '500 emails / month', 'Scope checks & change-order drafts', 'Billable extras report'], checkout: import.meta.env.VITE_CHECKOUT_URL_SOLO },
+  { id: 'pro', name: 'Pro', price: 39, featured: true, blurb: 'For full-time consultants and busy studios.', features: ['Unlimited clients', '3,000 emails / month', 'Automatic runs every 15 minutes', 'Revision tracking per client', 'Priority support'], checkout: import.meta.env.VITE_CHECKOUT_URL_PRO },
+  { id: 'studio', name: 'Studio', price: 99, blurb: 'For small agencies sharing client work.', features: ['Everything in Pro', '5 team seats', 'Shared client agreements', 'Monthly scope-creep report'], checkout: import.meta.env.VITE_CHECKOUT_URL_STUDIO },
+]
+const CURRENT_PLAN = { name: 'Early access', note: 'Free while Skopli is in beta.' }
+
+const NAV = [
+  { id: 'overview', label: 'Overview', icon: 'home' },
+  { id: 'inbox', label: 'Inbox', icon: 'inbox' },
+  { id: 'clients', label: 'Clients', icon: 'users' },
+]
+const NAV_ACCOUNT = [
+  { id: 'billing', label: 'Plan & billing', icon: 'card' },
+  { id: 'settings', label: 'Settings', icon: 'settings' },
+]
+const VIEWS = [...NAV, ...NAV_ACCOUNT].map((n) => n.id)
+const FILTERS = [
+  { id: 'all', label: 'All' },
+  { id: 'attention', label: 'Your call' },
+  { id: 'extras', label: 'Billable' },
+  { id: 'drafts', label: 'Drafts' },
 ]
 
-const formatDate = (value) => value ? new Date(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : 'Today'
-const titleCase = (value = '') => value.replaceAll('_', ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+const VERDICT = {
+  in_scope: { tag: 'In scope', sub: 'covered' },
+  out_of_scope: { tag: 'Billable', sub: 'extra work' },
+  unclear: { tag: 'Unclear', sub: 'your call' },
+  no_scope: { tag: 'No scope', sub: 'on file' },
+}
+const STATUS = { open: 'Open', drafted: 'Draft ready', needs_human: 'Waiting on you', resolved: 'Done' }
 
-function StatusPill({ value }) {
-  return <span className={`status-pill status-${value}`}>{titleCase(value)}</span>
+const money = (value) => `$${Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}`
+const shortDate = (value) => value ? new Date(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '—'
+const titleCase = (value = '') => value.replaceAll('_', ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+const lines = (text) => (text || '').split('\n').map((l) => l.trim()).filter(Boolean)
+const hueFor = (name = '') => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 20)
+const initials = (name = '') => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?'
+const sentence = (text = '') => text ? text[0].toUpperCase() + text.slice(1) : ''
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+const readTheme = () => { try { return localStorage.getItem('skopli_theme') || '' } catch { return '' } }
+const writeTheme = (t) => { try { t ? localStorage.setItem('skopli_theme', t) : localStorage.removeItem('skopli_theme') } catch { /* storage unavailable */ } }
+
+const ICONS = {
+  home: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z',
+  inbox: 'M3 13h5l1.5 3h5L16 13h5M5.5 5h13L21 13v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-6z',
+  users: 'M16 20v-1.5a3.5 3.5 0 0 0-3.5-3.5h-5A3.5 3.5 0 0 0 4 18.5V20M10 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7M20 20v-1.5a3.5 3.5 0 0 0-2.5-3.35M15.5 4.15a3.5 3.5 0 0 1 0 6.7',
+  card: 'M3 6.5A1.5 1.5 0 0 1 4.5 5h15A1.5 1.5 0 0 1 21 6.5v11a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5zM3 10h18M7 15h3',
+  settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1',
+  search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14M20 20l-3.5-3.5',
+  play: 'M7 4.5v15l12-7.5z',
+  refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7',
+  menu: 'M4 6h16M4 12h16M4 18h16',
+  check: 'M5 12.5 10 17 19 7',
+  dollar: 'M12 3v18M16.5 7.5c0-1.9-2-3-4.5-3s-4.5 1.2-4.5 3.2c0 4.6 9 2.4 9 7 0 2-2 3.3-4.5 3.3s-4.5-1.2-4.5-3',
+  alert: 'M12 9v4M12 17h.01M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0',
+  pen: 'M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4',
+  mail: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1M3 7l9 6 9-6',
+  copy: 'M9 9h10v11H9zM5 15V4h10',
+  logout: 'M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 16l-4-4 4-4M6 12h11',
+  plus: 'M12 5v14M5 12h14',
+}
+function Icon({ name, size }) {
+  return <svg className="i" viewBox="0 0 24 24" style={size ? { width: size, height: size } : undefined} aria-hidden="true"><path d={ICONS[name]}/></svg>
 }
 
-function EmailRow({ email, selected, onSelect, onAsk }) {
+function Avatar({ name, square }) {
+  return <span className={`avatar ${square ? 'sq' : ''}`} style={{ '--hue': hueFor(name) }} aria-hidden="true">{initials(name)}</span>
+}
+
+function Tag({ verdict, ask }) {
+  if (ask) return <span className="tag ask">Your call</span>
+  if (!verdict) return null
+  return <span className={`tag ${verdict}`}>{VERDICT[verdict]?.tag || titleCase(verdict)}</span>
+}
+
+/* ─── Inbox pieces ─── */
+
+function Row({ email, selected, needsDecision, onSelect }) {
+  const billable = email.scope_verdict === 'out_of_scope'
   return (
-    <div className={`email-row ${selected ? 'selected' : ''}`} onClick={() => onSelect(email)}>
-      <div className="email-row-main">
-        <div className="email-avatar">{(email.client_name || '?')[0].toUpperCase()}</div>
-        <div className="email-row-copy">
-          <div className="email-row-topline">
-            <strong>{email.client_name || 'Unknown sender'}</strong>
-            <span>{formatDate(email.created_at)}</span>
-          </div>
-          <div className="email-subject">{email.summary || 'No subject'}</div>
-          <div className="email-row-meta"><StatusPill value={email.status || 'open'} /><span>{titleCase(email.type)}</span></div>
-        </div>
-      </div>
-      <select className="row-menu" aria-label={`Actions for ${email.summary || 'email'}`} defaultValue="" onClick={(e) => e.stopPropagation()} onChange={(e) => { if (e.target.value === 'ask') onAsk(email); e.target.value = '' }}>
-        <option value="">•••</option>
-        <option value="ask">Ask about email</option>
-        <option value="open">Open details</option>
-      </select>
-    </div>
+    <button className={`row ${selected ? 'selected' : ''} ${billable ? 'billable' : ''}`} aria-pressed={selected} onClick={() => onSelect(email.request_id)}>
+      <Avatar name={email.client_name} square/>
+      <span className="row-main">
+        <span className="row-top"><span className="row-client">{email.client_name || 'Unknown sender'}</span><span className="row-date">{shortDate(email.created_at)}</span></span>
+        <span className="row-subject">{email.summary || 'No subject'}</span>
+        <span className="row-meta">
+          <Tag verdict={email.scope_verdict} ask={needsDecision}/>
+          <span className="type">{STATUS[email.status] || titleCase(email.status)}</span>
+          {billable && <span className="row-amount">{email.est_amount ? money(email.est_amount) : 'Unpriced'}</span>}
+        </span>
+      </span>
+    </button>
   )
 }
 
-function DetailPanel({ email, escalation, onResolve, onAsk }) {
-  const [question, setQuestion] = useState('')
-  if (!email) return <div className="detail-empty"><div className="detail-empty-icon">✦</div><strong>Select an email</strong><span>Choose an email from the grouped inbox to inspect it.</span></div>
-
-  const submitQuestion = (e) => {
+function PriceForm({ initialHours, submitLabel, onSubmit }) {
+  const [hours, setHours] = useState(initialHours ?? '')
+  const [amount, setAmount] = useState('')
+  const submit = (e) => {
     e.preventDefault()
-    if (!question.trim()) return
-    onAsk(question.trim(), email)
-    setQuestion('')
+    onSubmit({ hours: hours === '' ? null : Number(hours), amount: amount === '' ? null : Number(amount) })
   }
+  return (
+    <form className="price-form" onSubmit={submit}>
+      <label className="field"><span>Hours</span><input type="number" min="0" step="0.5" value={hours} onChange={(e) => setHours(e.target.value)} placeholder="4"/></label>
+      <label className="field"><span>Or fixed price ($)</span><input type="number" min="0" step="1" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="Uses client rate"/></label>
+      <button className="btn money" type="submit">{submitLabel}</button>
+    </form>
+  )
+}
+
+function CaseFile({ email, escalation, draft, onResolve, onPrice, showToast }) {
+  const [billing, setBilling] = useState(false)
+  if (!email) {
+    return <aside className="card casefile"><div className="empty"><div className="empty-icon"><Icon name="mail"/></div><h3>No email selected</h3><p>Pick an email to see the scope check and the reply Skopli drafted.</p></div></aside>
+  }
+  const v = email.scope_verdict
+  const copy = () => navigator.clipboard.writeText(draft.body).then(() => showToast('Draft copied. Paste it into your reply.'), () => showToast('Could not copy the draft.', 'error'))
 
   return (
-    <aside className="detail-panel">
-      <div className="detail-header">
-        <div><span className="eyebrow">Email detail</span><h2>{email.summary || 'No subject'}</h2></div>
-        <StatusPill value={email.status || 'open'} />
+    <aside className="card casefile">
+      <div className="case-head">
+        <div style={{ minWidth: 0 }}>
+          <span className="label">{titleCase(email.type)} · {shortDate(email.created_at)}</span>
+          <h2>{email.summary || 'No subject'}</h2>
+          <div className="case-from"><Avatar name={email.client_name}/><div style={{ minWidth: 0 }}><b>{email.client_name}</b>{email.sender && email.sender !== email.client_name && <span>{email.sender}</span>}</div></div>
+        </div>
+        {v && <span className={`stamp ${v}`}>{VERDICT[v]?.tag}<small>{VERDICT[v]?.sub}</small></span>}
       </div>
-      <div className="detail-sender"><div className="email-avatar large">{(email.client_name || '?')[0].toUpperCase()}</div><div><strong>{email.client_name || 'Unknown sender'}</strong><span>Received {formatDate(email.created_at)}</span></div></div>
-      <div className="detail-context"><span>Category</span><strong>{titleCase(email.type)}</strong><span>Request ID</span><code>{email.request_id?.slice(0, 12) || '—'}</code></div>
-      {escalation && <div className={`attention-box ${escalation.urgency === 'urgent' ? 'urgent' : ''}`}><span className="eyebrow">Needs your decision</span><strong>{escalation.reason}</strong><p>{escalation.human_prompt}</p><div className="detail-actions"><button className="button primary" onClick={() => onResolve(escalation.flag_id, 'Approve as in-scope')}>Approve</button><button className="button secondary" onClick={() => onResolve(escalation.flag_id, 'Flag as billable extra')}>Flag as billable</button></div></div>}
-      <div className="ask-card"><span className="eyebrow">Ask about this email</span><p>Use the email context to ask for a summary, risk check, or suggested reply.</p><form onSubmit={submitQuestion}><textarea value={question} onChange={(e) => setQuestion(e.target.value)} placeholder="What should I know about this email?" rows="3"/><button className="button dark" type="submit">Ask Skopli <span>→</span></button></form></div>
+
+      {escalation && (
+        <div className="case-section">
+          <div className={`decision ${escalation.urgency === 'urgent' ? 'urgent' : ''}`}>
+            <span className="label">Needs your call{escalation.reason && escalation.reason.length <= 32 ? ` · ${escalation.reason}` : ''}</span>
+            <h3>{escalation.human_prompt}</h3>
+            {billing
+              ? <PriceForm submitLabel="Record extra" onSubmit={(p) => onResolve(escalation.flag_id, { decision: 'billable', ...p })}/>
+              : <div className="actions">
+                  <button className="btn money" onClick={() => setBilling(true)}><Icon name="dollar"/>Billable extra</button>
+                  <button className="btn" onClick={() => onResolve(escalation.flag_id, { decision: 'in_scope' })}>It's in scope</button>
+                  <button className="btn quiet" onClick={() => onResolve(escalation.flag_id, { decision: 'dismiss' })}>Dismiss</button>
+                </div>}
+          </div>
+        </div>
+      )}
+
+      {v && (
+        <section className="case-section">
+          <div className="label"><span>Scope check</span></div>
+          {email.scope_reason && <p className="verdict-reason">{sentence(email.scope_reason)}</p>}
+          {email.contract_ref && <div className={`clause ${v}`}>§ {email.contract_ref}</div>}
+          {v === 'out_of_scope' && (email.est_amount
+            ? <div className="price-tag"><strong>{money(email.est_amount)}</strong><span>{email.est_hours ? `${email.est_hours} h estimated` : 'fixed price'}</span></div>
+            : <PriceForm key={email.request_id} initialHours={email.est_hours} submitLabel="Set price" onSubmit={(p) => onPrice(email.request_id, p)}/>)}
+        </section>
+      )}
+
+      {draft && (
+        <section className="case-section">
+          <div className="label"><span>Draft reply</span><button className="btn sm" onClick={copy}><Icon name="copy" size={14}/>Copy</button></div>
+          <div className="letter">{draft.body}</div>
+        </section>
+      )}
+
+      {email.body && (
+        <details className="case-section" open={!draft}>
+          <summary className="label">Original email</summary>
+          <p className="original">{email.body}</p>
+        </details>
+      )}
     </aside>
   )
 }
 
-function SettingsView({ showToast }) {
-  const [emailStatus, setEmailStatus] = useState(null)
+/* ─── Pages ─── */
+
+function OverviewPage({ user, requests, lists, summary, clients, emailStatus, escalationFor, openEmail, go, runCycle, running }) {
+  const steps = [
+    { done: !!emailStatus?.configured, title: 'Connect your inbox', text: emailStatus?.configured ? emailStatus.address : 'Until then Skopli uses a demo inbox.', action: ['Open settings', () => go('settings')] },
+    { done: clients.length > 0, title: 'Add your client agreements', text: 'What each client is paying for, and what they aren’t.', action: ['Add clients', () => go('clients')] },
+    { done: requests.length > 0, title: 'Run your first scope check', text: 'Skopli reads new client email and checks every request.', action: ['Check inbox', runCycle] },
+  ]
+  const done = steps.filter((s) => s.done).length
+  const firstName = (user.name || 'there').split(' ')[0]
+
+  return (
+    <>
+      <div className="page-title">
+        <div><h1>Welcome back, {firstName}</h1><p>Here's what your clients asked for, and what it's worth.</p></div>
+      </div>
+
+      {done < steps.length && (
+        <section className="card setup">
+          <div className="setup-intro">
+            <span className="label">Get started · {done}/{steps.length}</span>
+            <h2>Finish setting up Skopli</h2>
+            <p>Three steps and Skopli starts catching unpaid work for you.</p>
+            <div className="progress"><i style={{ width: `${(done / steps.length) * 100}%` }}/></div>
+          </div>
+          <div>
+            {steps.map((s) => (
+              <div key={s.title} className={`step ${s.done ? 'done' : ''}`}>
+                <span className="tick"><Icon name="check"/></span>
+                <div style={{ minWidth: 0 }}><strong>{s.title}</strong><p>{s.text}</p></div>
+                {!s.done && <button className="btn sm" onClick={s.action[1]} disabled={running}>{s.action[0]}</button>}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="kpis">
+        <button className="card kpi hero" onClick={() => go('inbox', 'extras')}>
+          <span className="kpi-top"><span className="label">Recovered revenue</span><Icon name="dollar"/></span>
+          <strong>{money(summary?.extras_amount)}</strong>
+          <small>{plural(summary?.extras_count || 0, 'billable extra')}{summary?.unpriced_extras ? ` · ${summary.unpriced_extras} unpriced` : ''}</small>
+        </button>
+        <button className="card kpi" onClick={() => go('inbox', 'attention')}>
+          <span className="kpi-top"><span className="label">Waiting on you</span><Icon name="alert"/></span>
+          <strong>{lists.attention.length}</strong><small>{lists.attention.length ? 'decisions to make' : 'all caught up'}</small>
+        </button>
+        <button className="card kpi" onClick={() => go('inbox', 'drafts')}>
+          <span className="kpi-top"><span className="label">Drafts ready</span><Icon name="pen"/></span>
+          <strong>{lists.drafts.length}</strong><small>replies to review</small>
+        </button>
+        <button className="card kpi" onClick={() => go('inbox', 'all')}>
+          <span className="kpi-top"><span className="label">Emails checked</span><Icon name="mail"/></span>
+          <strong>{requests.length}</strong><small>across {plural(clients.length, 'client')}</small>
+        </button>
+      </section>
+
+      <div className="grid-2">
+        <section className="card">
+          <div className="card-head"><div><h2>Waiting on you</h2><p>Skopli couldn't decide these alone.</p></div><button className="btn sm quiet" onClick={() => go('inbox', 'attention')}>View all</button></div>
+          {lists.attention.length === 0
+            ? <div className="mini-empty">Nothing needs you right now.</div>
+            : lists.attention.slice(0, 5).map((r) => (
+              <button key={r.request_id} className="mini-row" onClick={() => openEmail(r.request_id, 'attention')}>
+                <Avatar name={r.client_name} square/>
+                <span style={{ minWidth: 0 }}><strong>{r.client_name}</strong><span className="sub">{escalationFor(r.request_id)?.human_prompt || r.summary}</span></span>
+                <Tag ask/>
+              </button>
+            ))}
+        </section>
+        <section className="card">
+          <div className="card-head"><div><h2>Billable extras</h2><p>Work outside what clients agreed to.</p></div><button className="btn sm quiet" onClick={() => go('inbox', 'extras')}>View all</button></div>
+          {lists.extras.length === 0
+            ? <div className="mini-empty">No scope creep caught yet.</div>
+            : lists.extras.slice(0, 5).map((r) => (
+              <button key={r.request_id} className="mini-row" onClick={() => openEmail(r.request_id, 'extras')}>
+                <Avatar name={r.client_name} square/>
+                <span style={{ minWidth: 0 }}><strong>{r.client_name}</strong><span className="sub">{r.summary}</span></span>
+                <span className="amount billable">{r.est_amount ? money(r.est_amount) : '—'}</span>
+              </button>
+            ))}
+        </section>
+      </div>
+    </>
+  )
+}
+
+function InboxPage({ filter, setFilter, lists, visible, loading, selected, setSelectedId, escalationFor, drafts, onResolve, onPrice, showToast, runCycle, running, search }) {
+  return (
+    <>
+      <div className="page-title">
+        <div><h1>Inbox</h1><p>Every client email, checked against what you agreed.</p></div>
+        <div className="filters" role="tablist">
+          {FILTERS.map((f) => (
+            <button key={f.id} role="tab" aria-selected={filter === f.id} className={`filter ${filter === f.id ? 'active' : ''}`} onClick={() => setFilter(f.id)}>
+              {f.label}<span className="count">{lists[f.id].length}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="inbox">
+        <section className="card list">
+          {loading
+            ? [0, 1, 2, 3].map((i) => <div key={i} className="skel"><i style={{ width: '35%' }}/><i style={{ width: '80%' }}/></div>)
+            : visible.length === 0
+              ? <div className="empty"><div className="empty-icon"><Icon name="inbox"/></div><h3>{lists.all.length ? 'Nothing here' : 'Your inbox is clear'}</h3><p>{search ? `No emails match “${search}”.` : lists.all.length ? 'No emails in this view.' : 'Check your inbox to read new client email.'}</p>{!lists.all.length && <div className="actions"><button className="btn primary" onClick={runCycle} disabled={running}><Icon name="play"/>Check inbox</button></div>}</div>
+              : visible.map((email) => <Row key={email.request_id} email={email} selected={selected?.request_id === email.request_id} needsDecision={!!escalationFor(email.request_id)} onSelect={setSelectedId}/>)}
+        </section>
+        <CaseFile
+          key={selected?.request_id}
+          email={selected}
+          escalation={selected && escalationFor(selected.request_id)}
+          draft={selected && drafts.find((d) => d.request_id === selected.request_id)}
+          onResolve={onResolve} onPrice={onPrice} showToast={showToast}
+        />
+      </div>
+    </>
+  )
+}
+
+const EMPTY_CLIENT = { name: '', contact_emails: '', pricing_model: 'fixed', hourly_rate: 0, project_fee: 0, revisions_included: 0, revisions_used: 0, deliverables: '', exclusions: '', notes: '' }
+
+function ClientEditor({ client, onSave, onCancel, onDelete }) {
+  const [form, setForm] = useState({ ...EMPTY_CLIENT, ...client })
+  const [saving, setSaving] = useState(false)
+  const set = (field) => (e) => setForm((f) => ({ ...f, [field]: e.target.type === 'number' ? Number(e.target.value) : e.target.value }))
+  const submit = async (e) => {
+    e.preventDefault()
+    setSaving(true)
+    try { await onSave(form) } finally { setSaving(false) }
+  }
+  return (
+    <form onSubmit={submit} className="grid-2">
+      <section className="card">
+        <div className="card-head"><div><h2>Client details</h2><p>How Skopli recognises them, and how you bill.</p></div></div>
+        <div className="card-body stack">
+          <label className="field"><span>Client name</span><input required value={form.name} onChange={set('name')} placeholder="Acme Corp" autoFocus/></label>
+          <label className="field"><span>Emails or domain <small>· comma separated</small></span><input value={form.contact_emails} onChange={set('contact_emails')} placeholder="sarah@acme.com, acme.com"/></label>
+          <div className="grid-form">
+            <label className="field"><span>Pricing model</span><select value={form.pricing_model} onChange={set('pricing_model')}><option value="fixed">Fixed price</option><option value="retainer">Retainer</option><option value="hourly">Hourly</option></select></label>
+            <label className="field"><span>Project fee ($)</span><input type="number" min="0" value={form.project_fee} onChange={set('project_fee')}/></label>
+            <label className="field"><span>Rate for extras ($/h)</span><input type="number" min="0" value={form.hourly_rate} onChange={set('hourly_rate')}/></label>
+            <label className="field"><span>Revisions used / included</span><span className="pair"><input type="number" min="0" value={form.revisions_used} onChange={set('revisions_used')} aria-label="Revisions used"/>/<input type="number" min="0" value={form.revisions_included} onChange={set('revisions_included')} aria-label="Revisions included"/></span></label>
+          </div>
+          <label className="field"><span>Notes</span><textarea rows="3" value={form.notes} onChange={set('notes')}/></label>
+        </div>
+      </section>
+      <section className="card">
+        <div className="card-head"><div><h2>The agreement</h2><p>Paste from your contract or SOW.</p></div></div>
+        <div className="card-body stack">
+          <label className="field"><span>Included <small>· one deliverable per line</small></span><textarea rows="7" value={form.deliverables} onChange={set('deliverables')} placeholder={'Homepage + 4 inner pages\n2 analytics dashboards for sales\nResponsive build in Webflow'}/></label>
+          <label className="field"><span>Not included <small>· one per line</small></span><textarea rows="5" value={form.exclusions} onChange={set('exclusions')} placeholder={'Copywriting\nOngoing maintenance\nDashboards for other teams'}/></label>
+        </div>
+        <div className="form-foot">
+          <button className="btn primary" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save client'}</button>
+          <button className="btn quiet" type="button" onClick={onCancel}>Cancel</button>
+          <span className="spacer"/>
+          {client?.client_id && <button className="btn danger" type="button" onClick={() => onDelete(client)}>Delete</button>}
+        </div>
+      </section>
+    </form>
+  )
+}
+
+function ClientsPage({ clients, summary, reload, showToast }) {
+  const [editing, setEditing] = useState(null)
+  const stats = Object.fromEntries((summary?.clients || []).map((c) => [c.client_id, c]))
+
+  const save = async (form) => {
+    try { await api.post('/clients', form); showToast('Client saved.'); setEditing(null); reload() }
+    catch (e) { showToast(e.message, 'error') }
+  }
+  const remove = async (client) => {
+    if (!window.confirm(`Delete ${client.name} and their agreement?`)) return
+    try { await api.del(`/clients/${client.client_id}`); showToast('Client deleted.'); setEditing(null); reload() }
+    catch (e) { showToast(e.message, 'error') }
+  }
+  const loadSamples = async () => {
+    try { const r = await api.post('/clients/sample'); showToast(`Added ${plural(r.added, 'example client')}.`); reload() }
+    catch (e) { showToast(e.message, 'error') }
+  }
+
+  return (
+    <>
+      <div className="page-title">
+        <div><h1>{editing ? (editing.client_id ? editing.name : 'New client') : 'Clients'}</h1><p>{editing ? 'Skopli checks every request from this client against this agreement.' : 'What each client agreed to. Skopli checks every request against these.'}</p></div>
+        {!editing && <button className="btn primary" onClick={() => setEditing({})}><Icon name="plus"/>Add client</button>}
+      </div>
+
+      {editing && <ClientEditor client={editing} onSave={save} onCancel={() => setEditing(null)} onDelete={remove}/>}
+
+      {!editing && clients.length === 0 && (
+        <section className="card"><div className="empty">
+          <div className="empty-icon"><Icon name="users"/></div>
+          <h3>No clients yet</h3>
+          <p>Add each client and what's included in their project. Without it Skopli can't tell scope creep from agreed work.</p>
+          <div className="actions"><button className="btn primary" onClick={() => setEditing({})}><Icon name="plus"/>Add your first client</button><button className="btn" onClick={loadSamples}>Load examples</button></div>
+        </div></section>
+      )}
+
+      {!editing && clients.length > 0 && (
+        <section className="card">
+          <table className="table">
+            <thead><tr><th className="label">Client</th><th className="label">Included</th><th className="label">Not included</th><th className="label">Revisions</th><th className="label">Extras caught</th></tr></thead>
+            <tbody>
+              {clients.map((c) => {
+                const s = stats[c.client_id] || {}
+                const included = lines(c.deliverables), excluded = lines(c.exclusions)
+                const total = c.revisions_included || 0, used = c.revisions_used || 0
+                return (
+                  <tr key={c.client_id} className="clickable" tabIndex={0} onClick={() => setEditing(c)} onKeyDown={(e) => e.key === 'Enter' && setEditing(c)}>
+                    <td><div className="client-cell"><Avatar name={c.name} square/><div><strong>{c.name}</strong><span>{titleCase(c.pricing_model)}{c.project_fee ? ` · ${money(c.project_fee)}` : ''}{c.hourly_rate ? ` · ${money(c.hourly_rate)}/h` : ''}</span></div></div></td>
+                    <td><ul className="scope-list">{included.slice(0, 3).map((d) => <li key={d}>{d}</li>)}{included.length > 3 && <li className="none">+{included.length - 3} more</li>}{!included.length && <li className="none">Nothing recorded</li>}</ul></td>
+                    <td><ul className="scope-list excl">{excluded.slice(0, 3).map((d) => <li key={d}>{d}</li>)}{!excluded.length && <li className="none">—</li>}</ul></td>
+                    <td><span className="mono">{used}/{total}</span>{total > 0 && <div className={`meter ${used >= total ? 'full' : ''}`}>{Array.from({ length: Math.min(total, 8) }, (_, i) => <i key={i} className={i < used ? 'used' : ''}/>)}</div>}</td>
+                    <td><div className={`amount ${s.extras_amount ? 'billable' : ''}`}>{money(s.extras_amount)}</div><div className="muted" style={{ fontSize: 12 }}>{plural(s.extras_count || 0, 'request')}</div></td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </section>
+      )}
+    </>
+  )
+}
+
+function BillingPage({ summary }) {
+  const recovered = summary?.extras_amount || 0
+  return (
+    <>
+      <div className="page-title"><div><h1>Plan & billing</h1><p>You're on <b>{CURRENT_PLAN.name}</b>. {CURRENT_PLAN.note}</p></div></div>
+      {recovered > 0 && (
+        <section className="card roi">
+          <span className="roi-num">{money(recovered)}</span>
+          <p>in billable extras caught so far. That's {Math.max(1, Math.floor(recovered / PLANS[1].price))}× the monthly cost of Pro.</p>
+        </section>
+      )}
+      <div className="plans">
+        {PLANS.map((p) => (
+          <section key={p.id} className={`card plan ${p.featured ? 'featured' : ''}`}>
+            {p.featured && <span className="ribbon">Most popular</span>}
+            <h3>{p.name}</h3>
+            <div className="price"><strong>${p.price}</strong><span>/ month</span></div>
+            <p>{p.blurb}</p>
+            {p.checkout
+              ? <a className={`btn block ${p.featured ? 'money' : ''}`} href={p.checkout} target="_blank" rel="noreferrer">Upgrade to {p.name}</a>
+              : <button className="btn block" disabled title={`Set VITE_CHECKOUT_URL_${p.id.toUpperCase()} to enable checkout`}>Checkout coming soon</button>}
+            <ul>{p.features.map((f) => <li key={f}><Icon name="check" size={14}/>{f}</li>)}</ul>
+          </section>
+        ))}
+      </div>
+    </>
+  )
+}
+
+function SettingsPage({ emailStatus, showToast, onCleared, theme, setTheme }) {
   const [checking, setChecking] = useState(false)
-  useEffect(() => { api.get('/email/status').then(setEmailStatus).catch(() => setEmailStatus({ configured: false })) }, [])
   const verify = async () => {
     setChecking(true)
-    try { const result = await api.post('/email/verify'); setEmailStatus((current) => ({ ...current, configured: true, verified: result.verified })); showToast('Mailbox verified successfully.', 'success') }
+    try { await api.post('/email/verify'); showToast('Mailbox verified.') }
     catch (error) { showToast(error.message || 'Could not verify mailbox.', 'error') }
     finally { setChecking(false) }
   }
-  return <div className="settings-view"><div className="page-heading"><div><span className="eyebrow">Workspace</span><h1>Settings</h1><p>Manage how Skopli connects to your inbox and handles decisions.</p></div></div><div className="settings-grid"><section className="settings-card"><div className="settings-card-title"><div className="settings-icon">@</div><div><h3>Email connection</h3><p>Skopli reads unread messages and saves drafts through IMAP.</p></div></div><div className="settings-status"><span className={`status-dot ${emailStatus?.configured ? 'on' : ''}`}/><div><strong>{emailStatus?.configured ? 'Mailbox configured' : 'Mailbox not configured'}</strong><span>{emailStatus?.address || 'Add credentials in your deployment environment'}</span></div></div><div className="settings-note"><strong>How verification works</strong><p>Skopli uses your mailbox address and app password from the server environment. It opens a secure IMAP connection, checks the inbox, and never shows or stores the password in this app.</p></div><button className="button primary" onClick={verify} disabled={checking || !emailStatus?.configured}>{checking ? 'Verifying…' : 'Verify mailbox connection'}</button></section><section className="settings-card"><div className="settings-card-title"><div className="settings-icon">✦</div><div><h3>Agent preferences</h3><p>Choose how much autonomy Skopli has when processing email.</p></div></div><label className="setting-select-label">Default review level<select defaultValue="human"><option value="human">Ask me before ambiguous actions</option><option value="safe">Only ask for high-risk actions</option><option value="manual">Draft everything for review</option></select></label><label className="setting-select-label">Email grouping<select defaultValue="category"><option value="category">Group by category</option><option value="priority">Group by priority</option><option value="client">Group by client</option></select></label></section></div></div>
+  const clear = async () => {
+    if (!window.confirm('Clear all processed emails, drafts and decisions? Client agreements are kept.')) return
+    try { await api.post('/data/clear'); showToast('Processed data cleared.'); onCleared() }
+    catch (e) { showToast(e.message, 'error') }
+  }
+  return (
+    <>
+      <div className="page-title"><div><h1>Settings</h1><p>Your inbox connection, appearance and data.</p></div></div>
+      <div className="grid-2">
+        <section className="card">
+          <div className="card-head"><div><h2>Email connection</h2><p>Skopli reads unread mail and saves drafts. It never sends on its own.</p></div></div>
+          <div className="card-body stack">
+            <div className="status-line">
+              <span className={`dot ${emailStatus?.configured ? 'on' : ''}`}/>
+              <div><b>{emailStatus?.configured ? 'Mailbox connected' : 'Using the demo inbox'}</b><small>{emailStatus?.address || 'Set EMAIL_ADDRESS on the server to connect a real mailbox'}</small></div>
+            </div>
+            <div className="actions"><button className="btn" onClick={verify} disabled={checking || !emailStatus?.configured}>{checking ? 'Checking…' : 'Verify connection'}</button></div>
+          </div>
+        </section>
+        <div className="stack">
+          <section className="card">
+            <div className="card-head"><div><h2>Appearance</h2><p>Follow your system, or pick one.</p></div></div>
+            <div className="card-body">
+              <div className="segmented" role="radiogroup" aria-label="Theme">
+                {[['', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([value, label]) => (
+                  <button key={label} role="radio" aria-checked={theme === value} className={theme === value ? 'active' : ''} onClick={() => setTheme(value)}>{label}</button>
+                ))}
+              </div>
+            </div>
+          </section>
+          <section className="card">
+            <div className="card-head"><div><h2>Processed data</h2><p>Remove processed emails, drafts and decisions. Clients stay.</p></div></div>
+            <div className="card-body"><button className="btn danger" onClick={clear}>Clear processed data</button></div>
+          </section>
+        </div>
+      </div>
+    </>
+  )
 }
+
+/* ─── Shell ─── */
+
+function AccountMenu({ user, go, signOut }) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef(null)
+  useEffect(() => {
+    if (!open) return
+    const close = (e) => { if (!ref.current?.contains(e.target)) setOpen(false) }
+    const esc = (e) => { if (e.key === 'Escape') setOpen(false) }
+    document.addEventListener('mousedown', close)
+    document.addEventListener('keydown', esc)
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc) }
+  }, [open])
+  return (
+    <div className="account" ref={ref}>
+      {open && (
+        <div className="menu" role="menu">
+          <button role="menuitem" onClick={() => { setOpen(false); go('settings') }}><Icon name="settings"/>Settings</button>
+          <button role="menuitem" onClick={() => { setOpen(false); go('billing') }}><Icon name="card"/>Plan & billing</button>
+          <hr/>
+          <button role="menuitem" onClick={signOut}><Icon name="logout"/>Sign out</button>
+        </div>
+      )}
+      <button className="account-btn" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        <Avatar name={user.name || user.email}/>
+        <div><strong>{user.name || 'Your account'}</strong><span>{user.email}</span></div>
+      </button>
+    </div>
+  )
+}
+
+const PAGE_LABEL = { overview: 'Overview', inbox: 'Inbox', clients: 'Clients', billing: 'Plan & billing', settings: 'Settings' }
 
 export default function App() {
   // Auth temporarily disabled: always use a demo user
   const [currentUser, setCurrentUser] = useState({ user_id: 'demo-user', email: 'demo@skopli.local', name: 'Demo User' })
-  const [view, setView] = useState('inbox')
+  const [view, setViewState] = useState(() => {
+    const hash = window.location.hash.slice(1)
+    return VIEWS.includes(hash) ? hash : 'overview'
+  })
+  const [filter, setFilter] = useState('all')
   const [requests, setRequests] = useState([])
   const [escalations, setEscalations] = useState([])
   const [drafts, setDrafts] = useState([])
-  const [selected, setSelected] = useState(null)
+  const [clients, setClients] = useState([])
+  const [summary, setSummary] = useState(null)
+  const [emailStatus, setEmailStatus] = useState(null)
+  const [selectedId, setSelectedId] = useState(null)
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
   const [running, setRunning] = useState(false)
+  const [navOpen, setNavOpen] = useState(false)
   const [toast, setToast] = useState(null)
+  const [theme, setThemeState] = useState(readTheme)
 
-  const showToast = (message, type = 'success') => { setToast({ message, type }); setTimeout(() => setToast(null), 4000) }
-  const refreshData = useCallback(async () => { try { const [reqs, escs, drts] = await Promise.all([api.get('/requests'), api.get('/escalations'), api.get('/drafts')]); setRequests(reqs); setEscalations(escs); setDrafts(drts); setSelected((current) => current ? reqs.find((item) => item.request_id === current.request_id) || current : reqs[0] || null) } catch { showToast('Your session may have expired. Please sign in again.', 'error') } finally { setLoading(false) } }, [])
-  useEffect(() => { if (!currentUser) return; refreshData() }, [currentUser, refreshData])
+  useEffect(() => {
+    if (theme) document.documentElement.dataset.theme = theme
+    else delete document.documentElement.dataset.theme
+  }, [theme])
+  const setTheme = (t) => { setThemeState(t); writeTheme(t) }
 
-  const grouped = useMemo(() => ({ attention: requests.filter((r) => escalations.some((e) => e.related_request_id === r.request_id)), open: requests.filter((r) => !escalations.some((e) => e.related_request_id === r.request_id) && r.status !== 'resolved'), completed: requests.filter((r) => r.status === 'resolved' || r.status === 'drafted') }), [requests, escalations])
-  const visibleEmails = useMemo(() => { const source = view === 'attention' ? grouped.attention : view === 'drafts' ? requests.filter((r) => r.status === 'drafted') : view === 'activity' ? requests : requests; return source.filter((item) => `${item.client_name} ${item.summary} ${item.type}`.toLowerCase().includes(search.toLowerCase())) }, [view, requests, search, grouped])
-  const selectedEscalation = selected && escalations.find((e) => e.related_request_id === selected.request_id)
+  const go = useCallback((id, nextFilter) => {
+    setViewState(id); setNavOpen(false)
+    if (nextFilter) setFilter(nextFilter)
+    if (window.location.hash.slice(1) !== id) window.history.pushState(null, '', `#${id}`)
+  }, [])
+  useEffect(() => {
+    const onPop = () => { const hash = window.location.hash.slice(1); setViewState(VIEWS.includes(hash) ? hash : 'overview') }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
 
-  const runCycle = async () => { setRunning(true); try { const result = await api.post('/cycles/run'); showToast(`Cycle complete — ${result.actions_taken?.length || 0} emails processed.`); await refreshData() } catch (e) { showToast(e.message || 'Cycle failed.', 'error') } finally { setRunning(false) } }
-  const resolve = async (id, decision) => { try { await api.post(`/escalations/${id}/resolve`, { decision }); setEscalations((items) => items.filter((item) => item.flag_id !== id)); showToast('Decision recorded.') } catch (e) { showToast(e.message, 'error') } }
-  const ask = (question, email) => showToast(`Question captured for “${email.summary || 'this email'}”.`, 'success')
-  const signOut = () => { api.post('/auth/logout').catch(() => {}); localStorage.removeItem('skopli_user'); setCurrentUser(null) }
-  if (!currentUser) return <AuthView onLoginSuccess={(user) => { localStorage.setItem('skopli_user', JSON.stringify(user)); setCurrentUser(user) }} />
+  const showToast = useCallback((message, type = 'success') => { setToast({ message, type }); setTimeout(() => setToast(null), 4000) }, [])
+  const refreshData = useCallback(async () => {
+    try {
+      const [reqs, escs, drts, cls, sum] = await Promise.all([api.get('/requests'), api.get('/escalations'), api.get('/drafts'), api.get('/clients'), api.get('/scope/summary')])
+      setRequests([...reqs].reverse()); setEscalations(escs); setDrafts(drts); setClients(cls); setSummary(sum)
+    } catch (e) {
+      showToast(e.message === 'Failed to fetch' ? 'Cannot reach the Skopli server. Is the backend running?' : e.message, 'error')
+    } finally { setLoading(false) }
+  }, [showToast])
+  useEffect(() => {
+    if (!currentUser) return
+    refreshData()
+    api.get('/email/status').then(setEmailStatus).catch(() => setEmailStatus({ configured: false }))
+  }, [currentUser, refreshData])
 
-  return <div className="dashboard-shell"><aside className="sidebar"><div className="sidebar-brand"><img src="/favicon.svg" alt=""/><span>Sko<span>p</span>li</span></div><div className="workspace-switcher"><span className="workspace-label">WORKSPACE</span><select defaultValue="solo"><option value="solo">Solo consulting</option><option value="team">Team workspace</option></select></div><nav className="sidebar-nav">{navItems.map((item) => <button key={item.id} className={view === item.id ? 'active' : ''} onClick={() => setView(item.id)}><span>{item.icon}</span>{item.label}{item.id === 'attention' && grouped.attention.length > 0 && <b>{grouped.attention.length}</b>}</button>)}<div className="nav-divider"/><button className={view === 'settings' ? 'active' : ''} onClick={() => setView('settings')}><span>⚙</span>Settings</button></nav><div className="sidebar-bottom"><div className="plan-card"><span className="eyebrow">Agent status</span><strong>Ready to work</strong><span>Your inbox is private to you.</span></div><button className="signout-link" onClick={signOut}>Sign out</button></div></aside><main className="dashboard-main"><header className="dashboard-topbar"><div className="mobile-brand"><img src="/favicon.svg" alt=""/>Skopli</div><div className="topbar-search"><span>⌕</span><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search emails, clients, or topics"/></div><div className="topbar-actions"><button className="icon-button" title="Notifications">♢</button><select className="profile-menu" defaultValue="profile"><option value="profile">{currentUser.name || currentUser.email}</option><option value="settings" onClick={() => setView('settings')}>Settings</option><option value="signout">Sign out</option></select><button className="button primary run-button" onClick={runCycle} disabled={running}>{running ? 'Processing…' : 'Run cycle'} <span>↗</span></button></div></header>{view === 'settings' ? <SettingsView showToast={showToast}/> : <><div className="page-heading"><div><span className="eyebrow">{view === 'attention' ? 'Review queue' : 'Your inbox'}</span><h1>{view === 'attention' ? 'Needs your attention' : view === 'drafts' ? 'Draft replies' : view === 'activity' ? 'Activity' : 'Good morning, ' + (currentUser.name || 'there').split(' ')[0]}</h1><p>{view === 'inbox' ? 'Here is what Skopli found in your inbox today.' : 'Stay in control of every client conversation.'}</p></div><div className="heading-filter"><span>View</span><select value={view} onChange={(e) => setView(e.target.value)}><option value="inbox">All emails</option><option value="attention">Needs attention</option><option value="drafts">Draft replies</option><option value="activity">All activity</option></select></div></div><section className="stats-row"><div className="stat-card"><span className="stat-icon purple">✉</span><div><span>Emails processed</span><strong>{requests.length}</strong><small>Across your workspace</small></div></div><div className="stat-card"><span className="stat-icon amber">◈</span><div><span>Need your attention</span><strong>{grouped.attention.length}</strong><small>{grouped.attention.length ? 'Decisions waiting' : 'You are all caught up'}</small></div></div><div className="stat-card"><span className="stat-icon green">✎</span><div><span>Draft replies</span><strong>{drafts.length}</strong><small>Ready for review</small></div></div><div className="stat-card"><span className="stat-icon blue">✓</span><div><span>Handled automatically</span><strong>{grouped.completed.length}</strong><small>Without interruption</small></div></div></section><div className="dashboard-grid"><section className="inbox-panel"><div className="panel-header"><div><h2>{view === 'attention' ? 'Needs your attention' : view === 'drafts' ? 'Draft replies' : 'Email groups'}</h2><p>Organized by what needs your time next.</p></div><select className="panel-menu" defaultValue="category"><option value="category">Group by category</option><option value="priority">Group by priority</option><option value="client">Group by client</option></select></div>{loading ? <div className="loading-state">Loading your inbox…</div> : visibleEmails.length === 0 ? <div className="empty-dashboard"><div>✦</div><strong>No emails in this group</strong><span>Run a cycle when you are ready to process new messages.</span></div> : <div className="email-list">{visibleEmails.map((email) => <EmailRow key={email.request_id} email={email} selected={selected?.request_id === email.request_id} onSelect={setSelected} onAsk={(item) => { setSelected(item); showToast('Email opened. Ask your question in the detail panel.') }}/>)}</div>}</section><DetailPanel email={selected} escalation={selectedEscalation} onResolve={resolve} onAsk={ask}/></div></>}</main>{toast && <div className={`toast ${toast.type}`}>{toast.message}</div>}</div>
+  const escalationFor = useCallback((id) => escalations.find((e) => e.related_request_id === id), [escalations])
+  const lists = useMemo(() => ({
+    all: requests,
+    attention: requests.filter((r) => escalationFor(r.request_id)),
+    extras: requests.filter((r) => r.scope_verdict === 'out_of_scope'),
+    drafts: requests.filter((r) => drafts.some((d) => d.request_id === r.request_id)),
+  }), [requests, drafts, escalationFor])
+  const visible = useMemo(() => {
+    const q = search.toLowerCase()
+    return lists[filter].filter((r) => `${r.client_name} ${r.summary} ${r.type} ${r.body || ''}`.toLowerCase().includes(q))
+  }, [lists, filter, search])
+  const selected = visible.find((r) => r.request_id === selectedId) || visible[0] || null
+
+  const openEmail = (id, nextFilter) => { setSelectedId(id); go('inbox', nextFilter) }
+  const runCycle = async () => {
+    setRunning(true)
+    try {
+      const result = await api.post('/cycles/run')
+      const n = result.actions_taken?.length || 0
+      const extras = result.actions_taken?.filter((a) => a.scope_verdict === 'out_of_scope').length || 0
+      showToast(n ? `Checked ${plural(n, 'email')}${extras ? ` · caught ${plural(extras, 'billable extra')}` : ''}.` : 'No new client email.')
+      await refreshData()
+    } catch (e) { showToast(e.message || 'Could not check the inbox.', 'error') } finally { setRunning(false) }
+  }
+  const resolve = async (id, body) => {
+    try { await api.post(`/escalations/${id}/resolve`, body); showToast(body.decision === 'billable' ? 'Recorded as a billable extra.' : 'Decision recorded.'); await refreshData() }
+    catch (e) { showToast(e.message, 'error') }
+  }
+  const price = async (id, body) => {
+    try { await api.post(`/requests/${id}/price`, body); showToast('Price saved.'); await refreshData() }
+    catch (e) { showToast(e.message, 'error') }
+  }
+  const signOut = () => { api.post('/auth/logout').catch(() => {}); try { localStorage.removeItem('skopli_user') } catch { /* ignore */ } setCurrentUser(null) }
+  if (!currentUser) return <AuthView onLoginSuccess={(user) => { try { localStorage.setItem('skopli_user', JSON.stringify(user)) } catch { /* ignore */ } setCurrentUser(user) }} />
+
+  const counts = { inbox: lists.attention.length }
+  const navButton = (item) => (
+    <button key={item.id} className={`nav-item ${view === item.id ? 'active' : ''}`} aria-current={view === item.id ? 'page' : undefined} onClick={() => go(item.id)}>
+      <Icon name={item.icon}/>{item.label}{counts[item.id] > 0 && <span className="count hot">{counts[item.id]}</span>}
+    </button>
+  )
+
+  return (
+    <div className={`shell ${navOpen ? 'nav-open' : ''}`}>
+      <aside className="sidebar">
+        <div className="brand"><span className="brand-mark">s</span><span className="wordmark"><i>skopli</i><b>.</b></span></div>
+        <nav aria-label="Main">{NAV.map(navButton)}</nav>
+        <div className="nav-section label">Account</div>
+        <nav aria-label="Account">{NAV_ACCOUNT.map(navButton)}</nav>
+        <div className="sidebar-foot">
+          <div className="plan-card">
+            <span className="label">{CURRENT_PLAN.name}</span>
+            <strong><em>{money(summary?.extras_amount)}</em> recovered</strong>
+            <p>{CURRENT_PLAN.note}</p>
+            <button className="btn sm" onClick={() => go('billing')}>See plans</button>
+          </div>
+          <AccountMenu user={currentUser} go={go} signOut={signOut}/>
+        </div>
+      </aside>
+      <div className="scrim" onClick={() => setNavOpen(false)}/>
+
+      <div className="main">
+        <header className="topbar">
+          <button className="icon-btn menu-toggle" aria-label="Open menu" onClick={() => setNavOpen(true)}><Icon name="menu"/></button>
+          <div className="crumb"><span>Workspace</span>/<b>{PAGE_LABEL[view]}</b></div>
+          <div className="topbar-right">
+            <label className="search"><Icon name="search"/><input value={search} onChange={(e) => { setSearch(e.target.value); if (view !== 'inbox') go('inbox') }} placeholder="Search emails and clients" aria-label="Search emails"/></label>
+            <button className="btn primary" onClick={runCycle} disabled={running} title="Check the inbox for new client email">
+              <span className={running ? 'spin' : ''} style={{ display: 'grid' }}><Icon name={running ? 'refresh' : 'play'}/></span><span className="run-label">{running ? 'Checking…' : 'Check inbox'}</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="content">
+          {view === 'overview' && <OverviewPage user={currentUser} requests={requests} lists={lists} summary={summary} clients={clients} emailStatus={emailStatus} escalationFor={escalationFor} openEmail={openEmail} go={go} runCycle={runCycle} running={running}/>}
+          {view === 'inbox' && <InboxPage filter={filter} setFilter={setFilter} lists={lists} visible={visible} loading={loading} selected={selected} setSelectedId={setSelectedId} escalationFor={escalationFor} drafts={drafts} onResolve={resolve} onPrice={price} showToast={showToast} runCycle={runCycle} running={running} search={search}/>}
+          {view === 'clients' && <ClientsPage clients={clients} summary={summary} reload={refreshData} showToast={showToast}/>}
+          {view === 'billing' && <BillingPage summary={summary}/>}
+          {view === 'settings' && <SettingsPage emailStatus={emailStatus} showToast={showToast} onCleared={refreshData} theme={theme} setTheme={setTheme}/>}
+        </main>
+      </div>
+
+      {toast && <div className={`toast ${toast.type}`} role="status">{toast.message}</div>}
+    </div>
+  )
 }

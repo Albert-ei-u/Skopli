@@ -15,12 +15,14 @@ def draft_reply(request_id: str, client_name: str, reply_body: str) -> str:
         "body": reply_body,
         "created_at": datetime.utcnow().isoformat()
     }
-    state["drafts"].append(draft)
-    
+    state["drafts"] = [d for d in state["drafts"] if d.get("request_id") != request_id] + [draft]
+    subject, recipient = "Re: Your Request", client_name
+
     for req in state["requests"]:
         if req["request_id"] == request_id:
             req["status"] = RequestStatus.drafted.value
             subject = req.get("summary", "Re: Your Request")
+            recipient = req.get("sender") or client_name
             
     save_state(state)
     
@@ -28,7 +30,7 @@ def draft_reply(request_id: str, client_name: str, reply_body: str) -> str:
     import os
     if os.environ.get("EMAIL_ADDRESS") and os.environ.get("EMAIL_APP_PASSWORD"):
         from app.live_clients.email_client import save_draft_reply
-        save_draft_reply(client_name, subject, reply_body)
+        save_draft_reply(recipient, subject, reply_body)
         
     return f"Reply drafted successfully for request {request_id}."
 
@@ -61,7 +63,26 @@ def escalate_to_human(request_id: str, reason: str, human_prompt: str, urgency: 
     save_state(state)
     return f"Escalated to human for request {request_id}."
 
-def check_calendar_and_propose(request_id: str, requested_date: str, requested_time: str, alternative_time: str) -> str:
+def set_scope(request_id: str, verdict: str, reason: str = "", contract_ref: str = None, est_hours: float = None, est_amount: float = None) -> None:
+    """Records the scope verdict on a request."""
+    state = load_state()
+    for req in state["requests"]:
+        if req["request_id"] == request_id:
+            req.update({"scope_verdict": verdict, "scope_reason": reason, "contract_ref": contract_ref})
+            if est_hours is not None:
+                req["est_hours"] = est_hours
+            if est_amount is not None:
+                req["est_amount"] = est_amount
+    save_state(state)
+
+def flag_out_of_scope(request_id: str, client_name: str, reason: str, contract_reference: str, reply_body: str, estimated_hours: float = None, hourly_rate: float = None) -> str:
+    """Marks a request as billable extra work and drafts a change-order reply."""
+    amount = round(estimated_hours * hourly_rate, 2) if estimated_hours and hourly_rate else None
+    set_scope(request_id, "out_of_scope", reason, contract_reference, estimated_hours, amount)
+    draft_reply(request_id, client_name, reply_body)
+    return f"Flagged as out of scope for {client_name}" + (f" (est. ${amount:,.0f})." if amount else ".")
+
+def check_calendar_and_propose(request_id: str, requested_date: str, requested_time: str, alternative_time: str, client_name: str = "Unknown") -> str:
     """Checks for calendar conflict and drafts a reply proposing a time."""
     conflict = check_conflict(requested_date, requested_time)
     if conflict:
@@ -69,22 +90,23 @@ def check_calendar_and_propose(request_id: str, requested_date: str, requested_t
     else:
         reply = f"Yes, {requested_date} at {requested_time} works for me. I'll send an invite."
     
-    return draft_reply(request_id, "Unknown", reply)
+    return draft_reply(request_id, client_name, reply)
 
-def log_billable_work(request_id: str, client_name: str, description: str, hours: float) -> str:
-    """Logs billable work to the state."""
+def log_billable_work(request_id: str, client_name: str, description: str, hours: float, amount: float = None, kind: str = "work") -> str:
+    """Logs billable work (kind="work") or an approved out-of-scope extra (kind="extra")."""
     state = load_state()
     entry = DeliverableLogEntry(
         entry_id=str(uuid.uuid4()),
         client_name=client_name,
         description=description,
-        hours=hours,
+        hours=hours or 0,
         date_logged=datetime.utcnow().isoformat()
-    )
-    state["deliverables"].append(entry.dict())
-    
+    ).model_dump()
+    entry.update({"request_id": request_id, "amount": amount, "kind": kind})
+    state["deliverables"].append(entry)
+
     for req in state["requests"]:
-        if req["request_id"] == request_id:
+        if req["request_id"] == request_id and kind == "work":
             req["status"] = RequestStatus.resolved.value
             
     save_state(state)

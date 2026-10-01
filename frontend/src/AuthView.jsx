@@ -56,10 +56,9 @@ export default function AuthView({ onLoginSuccess }) {
       <div className="auth-card">
         <div className="auth-header">
           <div className="brand-lockup brand-lockup-centered">
-            <img className="brand-mark" src="/favicon.svg" alt="" aria-hidden="true" />
-            <div className="wordmark">Sko<span>p</span>li</div>
+            <div className="wordmark"><i>skopli</i><b>.</b></div>
           </div>
-          <p className="auth-tagline">Autonomous email triage & decisions for solo consultants</p>
+          <p className="auth-tagline">Reads your client email, checks every request against what you agreed, and drafts the change order when it's extra work.</p>
         </div>
 
         <div className="auth-tabs">
@@ -127,9 +126,7 @@ export default function AuthView({ onLoginSuccess }) {
           </button>
         </form>
 
-        <div className="auth-footer-badge">
-          AWS "Agents for Humans" Hackathon · Powered by Strands Agents SDK
-        </div>
+        <div className="auth-footer-badge">Drafts only · nothing is sent without you</div>
       </div>
     </div>
   )

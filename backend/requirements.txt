@@ -6,5 +6,5 @@ httpx
 groq
 strands-agents
 strands-agents-tools
-google-generativeai
+google-genai
 psycopg[binary]

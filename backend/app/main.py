@@ -4,14 +4,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Any, Dict, Optional
 import uuid
+import threading
 import json
 from pathlib import Path
 
 from app.agent.core import process_cycle
 from app.state import load_state, save_state, set_current_user, reset_current_user, current_user_id
 from app.db import init_db
+from app.db import list_clients, get_client, upsert_client, delete_client
+from app.agent import tools
 from app.schemas import (
-    RequestItem, EscalationFlag, DraftInvoice, DeliverableLogEntry,
+    RequestItem, EscalationFlag, DraftInvoice, DeliverableLogEntry, ClientIn,
     UserSignup, UserLogin, UserResponse, AuthResponse
 )
 from app.auth import signup_user, login_user, get_user_by_token, logout_user
@@ -47,7 +50,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173").split(",") if origin.strip()],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -94,13 +97,20 @@ def logout(response: Response, authorization: Optional[str] = Header(None), sess
 def get_me(user: Dict[str, Any] = Depends(get_current_user)):
     return user
 
+_cycle_locks: Dict[str, threading.Lock] = {}
+
 @app.post("/cycles/run")
 def run_cycle(user: Dict[str, Any] = Depends(get_current_user)):
+    # State is saved by rewriting the user's rows, so two overlapping cycles would overwrite each other.
+    lock = _cycle_locks.setdefault(user["user_id"], threading.Lock())
+    if not lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A cycle is already running. Wait for it to finish.")
     context_token = set_current_user(user["user_id"])
     try:
         actions = process_cycle(user_id=user["user_id"])
     finally:
         reset_current_user(context_token)
+        lock.release()
     return {"status": "success", "actions_taken": actions}
 
 @app.get("/requests", response_model=List[RequestItem])
@@ -119,27 +129,121 @@ def get_escalations(user: Dict[str, Any] = Depends(get_current_user)):
     return [e for e in state["escalations"] if not e["resolved"]]
 
 class ResolveRequest(BaseModel):
-    decision: str
+    decision: str  # "in_scope" | "billable" | "dismiss"
+    hours: Optional[float] = None
+    amount: Optional[float] = None
 
 @app.post("/escalations/{id}/resolve")
 def resolve_escalation(id: str, req: ResolveRequest, user: Dict[str, Any] = Depends(get_current_user)):
-    state = load_state(user["user_id"])
-    for esc in state["escalations"]:
-        if esc["flag_id"] == id:
-            esc["resolved"] = True
-            # In a real app we'd take action based on decision
-            save_state(state, user["user_id"])
-            return {"status": "resolved", "decision": req.decision}
-    raise HTTPException(status_code=404, detail="Escalation not found")
+    uid = user["user_id"]
+    state = load_state(uid)
+    esc = next((e for e in state["escalations"] if e["flag_id"] == id), None)
+    if not esc:
+        raise HTTPException(status_code=404, detail="Escalation not found")
+    esc["resolved"] = True
+    save_state(state, uid)
+    request = next((r for r in state["requests"] if r["request_id"] == esc["related_request_id"]), None)
+    if request is None:
+        return {"status": "resolved", "decision": req.decision}
+
+    token = set_current_user(uid)
+    try:
+        if req.decision == "billable":
+            client = get_client(uid, request["client_id"]) if request.get("client_id") else None
+            amount = req.amount
+            if amount is None and req.hours and client and client.get("hourly_rate"):
+                amount = round(req.hours * float(client["hourly_rate"]), 2)
+            tools.set_scope(request["request_id"], "out_of_scope", "You marked this as a billable extra.", request.get("contract_ref"), req.hours, amount)
+            tools.log_billable_work(request["request_id"], request["client_name"], request.get("summary") or "Extra work", req.hours or 0, amount=amount, kind="extra")
+        elif req.decision == "in_scope":
+            tools.set_scope(request["request_id"], "in_scope", "You approved this as part of the agreed scope.", request.get("contract_ref"))
+        state = load_state(uid)
+        for r in state["requests"]:
+            if r["request_id"] == request["request_id"]:
+                r["status"] = "resolved"
+        save_state(state, uid)
+    finally:
+        reset_current_user(token)
+    return {"status": "resolved", "decision": req.decision}
+
+class PriceRequest(BaseModel):
+    hours: Optional[float] = None
+    amount: Optional[float] = None
+
+@app.post("/requests/{request_id}/price")
+def price_extra(request_id: str, req: PriceRequest, user: Dict[str, Any] = Depends(get_current_user)):
+    """Set or correct the hours/amount on an out-of-scope request."""
+    uid = user["user_id"]
+    state = load_state(uid)
+    request = next((r for r in state["requests"] if r["request_id"] == request_id), None)
+    if not request:
+        raise HTTPException(status_code=404, detail="Request not found")
+    amount = req.amount
+    if amount is None and req.hours:
+        client = get_client(uid, request["client_id"]) if request.get("client_id") else None
+        if client and client.get("hourly_rate"):
+            amount = round(req.hours * float(client["hourly_rate"]), 2)
+    request.update({"scope_verdict": "out_of_scope", "est_hours": req.hours, "est_amount": amount})
+    save_state(state, uid)
+    return request
+
+# ── Clients & scope ─────────────────────────────────────────
+@app.get("/clients")
+def get_clients(user: Dict[str, Any] = Depends(get_current_user)):
+    return list_clients(user["user_id"])
+
+@app.post("/clients")
+def save_client(client: ClientIn, user: Dict[str, Any] = Depends(get_current_user)):
+    if client.client_id and not get_client(user["user_id"], client.client_id):
+        raise HTTPException(status_code=404, detail="Client not found")
+    return upsert_client(user["user_id"], client.model_dump())
+
+@app.delete("/clients/{client_id}")
+def remove_client(client_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+    if not delete_client(user["user_id"], client_id):
+        raise HTTPException(status_code=404, detail="Client not found")
+    return {"status": "deleted"}
+
+@app.post("/clients/sample")
+def load_sample_clients(user: Dict[str, Any] = Depends(get_current_user)):
+    """Adds example clients matching the demo inbox, skipping names that already exist."""
+    existing = {c["name"].lower() for c in list_clients(user["user_id"])}
+    samples = json.loads((Path(__file__).parent.parent / "fixtures" / "mock_clients.json").read_text(encoding="utf-8"))
+    added = [upsert_client(user["user_id"], ClientIn(**c).model_dump()) for c in samples if c["name"].lower() not in existing]
+    return {"added": len(added)}
+
+@app.get("/scope/summary")
+def scope_summary(user: Dict[str, Any] = Depends(get_current_user)):
+    uid = user["user_id"]
+    extras = [r for r in load_state(uid)["requests"] if r.get("scope_verdict") == "out_of_scope"]
+    per_client = []
+    for c in list_clients(uid):
+        mine = [r for r in extras if r.get("client_id") == c["client_id"]]
+        per_client.append({
+            "client_id": c["client_id"], "name": c["name"],
+            "revisions_used": c.get("revisions_used") or 0, "revisions_included": c.get("revisions_included") or 0,
+            "extras_count": len(mine), "extras_amount": round(sum(r.get("est_amount") or 0 for r in mine), 2),
+        })
+    return {
+        "extras_count": len(extras),
+        "extras_amount": round(sum(r.get("est_amount") or 0 for r in extras), 2),
+        "unpriced_extras": len([r for r in extras if not r.get("est_amount")]),
+        "clients": per_client,
+    }
 
 class InvoiceRequest(BaseModel):
     client_name: str
 
+DEFAULT_HOURLY_RATE = 150.0
+
 def generate_invoice(req: InvoiceRequest, user_id: Optional[str] = None):
-    state = load_state(user_id or current_user_id())
+    uid = user_id or current_user_id()
+    state = load_state(uid)
+    client = next((c for c in list_clients(uid) if c["name"] == req.client_name), None)
+    rate = float(client["hourly_rate"]) if client and client.get("hourly_rate") else DEFAULT_HOURLY_RATE
     client_logs = [DeliverableLogEntry(**d) for d in state["deliverables"] if d["client_name"] == req.client_name]
-    
-    total = sum(log.hours * 150 for log in client_logs) # Assuming $150/hr rate
+
+    total = sum(log.amount if log.amount is not None else log.hours * rate for log in client_logs)
     
     invoice = DraftInvoice(
         invoice_id=str(uuid.uuid4()),
@@ -180,5 +284,8 @@ def verify_email(user: Dict[str, Any] = Depends(get_current_user)):
 def clear_data(user: Dict[str, Any] = Depends(get_current_user)):
     """Clear all processed data (requests, escalations, drafts, deliverables) from the database."""
     from app.db import reset_db_to_demo
+    from app.mock_data.inbox_client import reset_mock_inbox
     reset_db_to_demo(user["user_id"])
+    if not os.environ.get("EMAIL_ADDRESS"):
+        reset_mock_inbox()
     return {"status": "cleared", "message": "All data cleared. Run a new cycle to process real emails."}

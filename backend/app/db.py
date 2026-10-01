@@ -64,6 +64,22 @@ def get_connection():
     conn.row_factory = sqlite3.Row
     return conn
 
+def _columns(conn, table: str) -> set:
+    if DATABASE_URL:
+        rows = conn.execute("SELECT column_name FROM information_schema.columns WHERE table_name = ?", (table,)).fetchall()
+        return {r["column_name"] for r in rows}
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+def _add_column(conn, table: str, col: str, coltype: str):
+    if col not in _columns(conn, table):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
+
+REQUEST_EXTRA_COLUMNS = [
+    ("sender", "TEXT"), ("body", "TEXT"), ("client_id", "TEXT"),
+    ("scope_verdict", "TEXT"), ("scope_reason", "TEXT"), ("contract_ref", "TEXT"),
+    ("est_hours", "REAL"), ("est_amount", "REAL"),
+]
+
 def init_db():
     conn = get_connection()
     cursor = conn.cursor()
@@ -173,11 +189,32 @@ def init_db():
     )
     """)
 
+    # 8. clients: the agreed scope Skopli checks every request against
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS clients (
+        client_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        contact_emails TEXT DEFAULT '',
+        pricing_model TEXT DEFAULT 'fixed',
+        hourly_rate REAL DEFAULT 0,
+        project_fee REAL DEFAULT 0,
+        revisions_included INTEGER DEFAULT 0,
+        revisions_used INTEGER DEFAULT 0,
+        deliverables TEXT DEFAULT '',
+        exclusions TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    conn.commit()
+
     for table in ("requests", "escalations", "drafts", "deliverables", "invoices"):
-        try:
-            cursor.execute(f"ALTER TABLE {table} ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT 'system'")
-        except Exception:
-            pass
+        _add_column(conn, table, "owner_user_id", "TEXT NOT NULL DEFAULT 'system'")
+    for col, coltype in REQUEST_EXTRA_COLUMNS:
+        _add_column(conn, "requests", col, coltype)
+    _add_column(conn, "deliverables", "amount", "REAL")
+    _add_column(conn, "deliverables", "kind", "TEXT DEFAULT 'work'")
     
     conn.commit()
     
@@ -344,9 +381,11 @@ def save_all_state(state: Dict[str, Any], user_id: str = DEFAULT_SCOPE):
     cursor = conn.cursor()
     
     cursor.execute("DELETE FROM requests WHERE owner_user_id = ?", (user_id,))
+    extra_cols = [c for c, _ in REQUEST_EXTRA_COLUMNS]
+    req_cols = ["request_id", "owner_user_id", "client_name", "source_email_id", "summary", "type", "status", "urgency", "created_at"] + extra_cols
+    req_sql = f"INSERT INTO requests ({', '.join(req_cols)}) VALUES ({', '.join('?' * len(req_cols))})"
     for req in state.get("requests", []):
-        cursor.execute("INSERT INTO requests (request_id, owner_user_id, client_name, source_email_id, summary, type, status, urgency) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", 
-                       (req.get("request_id"), user_id, req.get("client_name"), req.get("source_email_id"), req.get("summary"), req.get("type"), req.get("status"), req.get("urgency", "normal")))
+        cursor.execute(req_sql, (req.get("request_id"), user_id, req.get("client_name"), req.get("source_email_id"), req.get("summary"), req.get("type"), req.get("status"), req.get("urgency", "normal"), req.get("created_at") or datetime.utcnow().isoformat(), *[req.get(c) for c in extra_cols]))
                        
     cursor.execute("DELETE FROM escalations WHERE owner_user_id = ?", (user_id,))
     for esc in state.get("escalations", []):
@@ -360,8 +399,8 @@ def save_all_state(state: Dict[str, Any], user_id: str = DEFAULT_SCOPE):
                        
     cursor.execute("DELETE FROM deliverables WHERE owner_user_id = ?", (user_id,))
     for deliv in state.get("deliverables", []):
-        cursor.execute("INSERT INTO deliverables (entry_id, owner_user_id, request_id, client_name, description, hours, date_logged) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                       (deliv.get("log_id") or deliv.get("entry_id", str(uuid.uuid4())), user_id, deliv.get("request_id"), deliv.get("client_name"), deliv.get("description"), deliv.get("hours"), deliv.get("timestamp") or deliv.get("date_logged", datetime.utcnow().isoformat())))
+        cursor.execute("INSERT INTO deliverables (entry_id, owner_user_id, request_id, client_name, description, hours, date_logged, amount, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (deliv.get("log_id") or deliv.get("entry_id", str(uuid.uuid4())), user_id, deliv.get("request_id"), deliv.get("client_name"), deliv.get("description"), deliv.get("hours") or 0, deliv.get("timestamp") or deliv.get("date_logged", datetime.utcnow().isoformat()), deliv.get("amount"), deliv.get("kind") or "work"))
                        
     conn.commit()
     conn.close()
@@ -370,5 +409,47 @@ def reset_db_to_demo(user_id: str = DEFAULT_SCOPE):
     conn = get_connection()
     for table in ("requests", "escalations", "drafts", "deliverables"):
         conn.execute(f"DELETE FROM {table} WHERE owner_user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+# --- Clients (agreed scope) ---
+CLIENT_FIELDS = ["name", "contact_emails", "pricing_model", "hourly_rate", "project_fee", "revisions_included", "revisions_used", "deliverables", "exclusions", "notes"]
+
+def list_clients(user_id: str) -> List[Dict[str, Any]]:
+    conn = get_connection()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM clients WHERE owner_user_id = ? ORDER BY name", (user_id,)).fetchall()]
+    conn.close()
+    return rows
+
+def get_client(user_id: str, client_id: str) -> Optional[Dict[str, Any]]:
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM clients WHERE owner_user_id = ? AND client_id = ?", (user_id, client_id)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+def upsert_client(user_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    client_id = data.get("client_id") or str(uuid.uuid4())
+    values = [data.get(f) for f in CLIENT_FIELDS]
+    conn = get_connection()
+    exists = conn.execute("SELECT 1 FROM clients WHERE owner_user_id = ? AND client_id = ?", (user_id, client_id)).fetchone()
+    if exists:
+        conn.execute(f"UPDATE clients SET {', '.join(f + ' = ?' for f in CLIENT_FIELDS)} WHERE owner_user_id = ? AND client_id = ?", (*values, user_id, client_id))
+    else:
+        conn.execute(f"INSERT INTO clients (client_id, owner_user_id, {', '.join(CLIENT_FIELDS)}) VALUES ({', '.join('?' * (len(CLIENT_FIELDS) + 2))})", (client_id, user_id, *values))
+    conn.commit()
+    conn.close()
+    return get_client(user_id, client_id)
+
+def delete_client(user_id: str, client_id: str) -> bool:
+    conn = get_connection()
+    existed = conn.execute("SELECT 1 FROM clients WHERE owner_user_id = ? AND client_id = ?", (user_id, client_id)).fetchone()
+    conn.execute("DELETE FROM clients WHERE owner_user_id = ? AND client_id = ?", (user_id, client_id))
+    conn.commit()
+    conn.close()
+    return bool(existed)
+
+def increment_revisions_used(user_id: str, client_id: str):
+    conn = get_connection()
+    conn.execute("UPDATE clients SET revisions_used = COALESCE(revisions_used, 0) + 1 WHERE owner_user_id = ? AND client_id = ?", (user_id, client_id))
     conn.commit()
     conn.close()

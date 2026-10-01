@@ -6,6 +6,7 @@ import socket
 import time
 from email.message import EmailMessage
 from email.utils import formatdate
+from email.header import decode_header, make_header
 from datetime import datetime
 from typing import List, Dict, Optional
 
@@ -42,8 +43,8 @@ def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = No
             raw_email = data[0][1]
             msg = email.message_from_bytes(raw_email)
             
-            subject = msg.get('Subject', 'No Subject')
-            sender = msg.get('From', 'Unknown Sender')
+            subject = _decode(msg.get('Subject')) or 'No Subject'
+            sender = _decode(msg.get('From')) or 'Unknown Sender'
             date = msg.get('Date', datetime.utcnow().isoformat())
             
             body = ""
@@ -67,7 +68,8 @@ def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = No
                 "subject": subject,
                 "body": body.strip(),
                 "date": date,
-                "processed": False
+                "processed": False,
+                "bulk": is_bulk_mail(msg, sender),
             })
             
             # Note: Fetching marks it as SEEN automatically in IMAP.
@@ -78,6 +80,27 @@ def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = No
     except Exception as e:
         print(f"[Live Email Error] Failed to fetch emails: {e}")
         return []
+
+def _decode(value: Optional[str]) -> str:
+    """Decode RFC 2047 headers like =?UTF-8?Q?...?= into readable text."""
+    if not value:
+        return ""
+    try:
+        return str(make_header(decode_header(value))).strip()
+    except Exception:
+        return value.strip()
+
+BULK_SENDER_HINTS = ("noreply", "no-reply", "donotreply", "do-not-reply", "notifications@", "notification@", "newsletter", "mailer-daemon", "news@", "marketing@", "updates@", "hello@", "info@")
+
+def is_bulk_mail(msg, sender: str) -> bool:
+    """Newsletters, notifications and automated mail, which are never client requests."""
+    if msg.get("List-Unsubscribe") or msg.get("List-Id"):
+        return True
+    if (msg.get("Precedence") or "").lower() in ("bulk", "list", "junk"):
+        return True
+    if (msg.get("Auto-Submitted") or "no").lower() != "no":
+        return True
+    return any(hint in sender.lower() for hint in BULK_SENDER_HINTS)
 
 def test_email_connection(user: str, pwd: str, imap_url: str = "imap.gmail.com") -> bool:
     """Quick connectivity test — returns True if credentials are valid."""
