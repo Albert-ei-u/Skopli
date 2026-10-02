@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import AuthView from './AuthView'
+import { PLANS, CURRENT_PLAN } from './plans'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 
@@ -18,14 +18,6 @@ const request = (method) => (path, body) => fetch(`${API}${path}`, {
 })
 const api = { get: request('GET'), post: request('POST'), del: request('DELETE') }
 
-// Plans shown on the Billing page. Upgrade buttons open a Stripe Payment Link
-// (or any checkout URL) set in VITE_CHECKOUT_URL_<PLAN>; without one the button is disabled.
-const PLANS = [
-  { id: 'solo', name: 'Solo', price: 19, blurb: 'For freelancers with a few active clients.', features: ['Up to 5 clients', '500 emails / month', 'Scope checks & change-order drafts', 'Billable extras report'], checkout: import.meta.env.VITE_CHECKOUT_URL_SOLO },
-  { id: 'pro', name: 'Pro', price: 39, featured: true, blurb: 'For full-time consultants and busy studios.', features: ['Unlimited clients', '3,000 emails / month', 'Automatic runs every 15 minutes', 'Revision tracking per client', 'Priority support'], checkout: import.meta.env.VITE_CHECKOUT_URL_PRO },
-  { id: 'studio', name: 'Studio', price: 99, blurb: 'For small agencies sharing client work.', features: ['Everything in Pro', '5 team seats', 'Shared client agreements', 'Monthly scope-creep report'], checkout: import.meta.env.VITE_CHECKOUT_URL_STUDIO },
-]
-const CURRENT_PLAN = { name: 'Early access', note: 'Free while Skopli is in beta.' }
 
 const NAV = [
   { id: 'overview', label: 'Overview', icon: 'home' },
@@ -172,14 +164,45 @@ function PriceForm({ initialHours, submitLabel, onSubmit }) {
 
 function CaseFile({ email, escalation, draft, onResolve, onPrice, showToast }) {
   const [billing, setBilling] = useState(false)
+  const [page, setPage] = useState(0)
   if (!email) {
     return <aside className="card casefile"><div className="empty"><div className="empty-icon"><Icon name="mail"/></div><h3>No email selected</h3><p>Pick an email to see the scope check and the reply Skopli drafted.</p></div></aside>
   }
   const v = email.scope_verdict
   const copy = () => navigator.clipboard.writeText(draft.body).then(() => showToast('Draft copied. Paste it into your reply.'), () => showToast('Could not copy the draft.', 'error'))
 
+  // The detail is split into pages you step through instead of one long scroll.
+  const pages = [
+    escalation && { id: 'decision', label: 'Your decision', body: (
+      <div className={`decision ${escalation.urgency === 'urgent' ? 'urgent' : ''}`}>
+        <span className="label">Needs your call{escalation.reason && escalation.reason.length <= 32 ? ` · ${escalation.reason}` : ''}</span>
+        <h3>{escalation.human_prompt}</h3>
+        {billing
+          ? <PriceForm submitLabel="Record extra" onSubmit={(p) => onResolve(escalation.flag_id, { decision: 'billable', ...p })}/>
+          : <div className="actions">
+              <button className="btn money" onClick={() => setBilling(true)}><Icon name="dollar"/>Billable extra</button>
+              <button className="btn" onClick={() => onResolve(escalation.flag_id, { decision: 'in_scope' })}>It's in scope</button>
+              <button className="btn quiet" onClick={() => onResolve(escalation.flag_id, { decision: 'dismiss' })}>Dismiss</button>
+            </div>}
+      </div>
+    ) },
+    v && { id: 'scope', label: 'Scope check', body: (
+      <>
+        {email.scope_reason && <p className="verdict-reason">{sentence(email.scope_reason)}</p>}
+        {email.contract_ref && <div className={`clause ${v}`}>§ {email.contract_ref}</div>}
+        {v === 'out_of_scope' && (email.est_amount
+          ? <div className="price-tag"><strong>{money(email.est_amount)}</strong><span>{email.est_hours ? `${email.est_hours} h estimated` : 'fixed price'}</span></div>
+          : <PriceForm key={email.request_id} initialHours={email.est_hours} submitLabel="Set price" onSubmit={(p) => onPrice(email.request_id, p)}/>)}
+      </>
+    ) },
+    draft && { id: 'draft', label: 'Draft reply', action: <button className="btn sm" onClick={copy}><Icon name="copy" size={14}/>Copy</button>, body: <div className="letter">{draft.body}</div> },
+    email.body && { id: 'original', label: 'Original email', body: <p className="original">{email.body}</p> },
+  ].filter(Boolean)
+  const current = Math.min(page, Math.max(0, pages.length - 1))
+  const shown = pages[current]
+
   return (
-    <aside className="card casefile">
+    <aside className="card casefile paged">
       <div className="case-head">
         <div style={{ minWidth: 0 }}>
           <span className="label">{titleCase(email.type)} · {shortDate(email.created_at)}</span>
@@ -189,46 +212,24 @@ function CaseFile({ email, escalation, draft, onResolve, onPrice, showToast }) {
         {v && <span className={`stamp ${v}`}>{VERDICT[v]?.tag}<small>{VERDICT[v]?.sub}</small></span>}
       </div>
 
-      {escalation && (
-        <div className="case-section">
-          <div className={`decision ${escalation.urgency === 'urgent' ? 'urgent' : ''}`}>
-            <span className="label">Needs your call{escalation.reason && escalation.reason.length <= 32 ? ` · ${escalation.reason}` : ''}</span>
-            <h3>{escalation.human_prompt}</h3>
-            {billing
-              ? <PriceForm submitLabel="Record extra" onSubmit={(p) => onResolve(escalation.flag_id, { decision: 'billable', ...p })}/>
-              : <div className="actions">
-                  <button className="btn money" onClick={() => setBilling(true)}><Icon name="dollar"/>Billable extra</button>
-                  <button className="btn" onClick={() => onResolve(escalation.flag_id, { decision: 'in_scope' })}>It's in scope</button>
-                  <button className="btn quiet" onClick={() => onResolve(escalation.flag_id, { decision: 'dismiss' })}>Dismiss</button>
-                </div>}
-          </div>
+      {pages.length > 0 && <>
+        <div className="case-tabs" role="tablist">
+          {pages.map((p, i) => (
+            <button key={p.id} role="tab" aria-selected={i === current} className={`case-tab ${i === current ? 'active' : ''}`} onClick={() => setPage(i)}>
+              <span className="mono">{i + 1}</span>{p.label}
+            </button>
+          ))}
         </div>
-      )}
-
-      {v && (
-        <section className="case-section">
-          <div className="label"><span>Scope check</span></div>
-          {email.scope_reason && <p className="verdict-reason">{sentence(email.scope_reason)}</p>}
-          {email.contract_ref && <div className={`clause ${v}`}>§ {email.contract_ref}</div>}
-          {v === 'out_of_scope' && (email.est_amount
-            ? <div className="price-tag"><strong>{money(email.est_amount)}</strong><span>{email.est_hours ? `${email.est_hours} h estimated` : 'fixed price'}</span></div>
-            : <PriceForm key={email.request_id} initialHours={email.est_hours} submitLabel="Set price" onSubmit={(p) => onPrice(email.request_id, p)}/>)}
+        <section className="case-page" role="tabpanel" key={shown.id}>
+          {shown.action && <div className="case-page-action">{shown.action}</div>}
+          {shown.body}
         </section>
-      )}
-
-      {draft && (
-        <section className="case-section">
-          <div className="label"><span>Draft reply</span><button className="btn sm" onClick={copy}><Icon name="copy" size={14}/>Copy</button></div>
-          <div className="letter">{draft.body}</div>
-        </section>
-      )}
-
-      {email.body && (
-        <details className="case-section" open={!draft}>
-          <summary className="label">Original email</summary>
-          <p className="original">{email.body}</p>
-        </details>
-      )}
+        <div className="case-nav">
+          <button className="btn sm" onClick={() => setPage(current - 1)} disabled={current === 0}>‹ {current > 0 ? pages[current - 1].label : 'Previous'}</button>
+          <span className="muted mono">{current + 1} / {pages.length}</span>
+          <button className="btn sm" onClick={() => setPage(current + 1)} disabled={current === pages.length - 1}>{current < pages.length - 1 ? pages[current + 1].label : 'Next'} ›</button>
+        </div>
+      </>}
     </aside>
   )
 }
@@ -541,6 +542,47 @@ function SettingsPage({ emailStatus, showToast, onCleared, theme, setTheme }) {
   )
 }
 
+/* ─── Live progress of a running check ─── */
+
+const STAGES = [
+  { id: 'connecting', label: 'Connect' },
+  { id: 'reading', label: 'Read inbox' },
+  { id: 'checking', label: 'Check emails' },
+  { id: 'saving', label: 'Save drafts' },
+]
+
+function CycleProgress({ progress }) {
+  const stage = progress.stage
+  const finished = stage === 'done' || stage === 'error'
+  const stageIndex = finished ? STAGES.length : Math.max(0, STAGES.findIndex((s) => s.id === stage))
+  const total = progress.total || 0, done = progress.done || 0
+  // Overall bar: first two stages are quick, checking emails is most of the work.
+  const pct = finished ? 100 : stage === 'checking' && total ? 25 + (done / total) * 65 : stage === 'saving' ? 92 : stageIndex * 12 + 5
+  const skipped = (progress.skipped?.not_clients || 0) + (progress.skipped?.newsletters || 0)
+  return (
+    <section className={`card progress-card ${finished ? 'finished' : ''} ${stage === 'error' ? 'failed' : ''}`} role="status" aria-live="polite">
+      <div className="progress-top">
+        <span className={finished ? '' : 'spin'} style={{ display: 'grid' }}><Icon name={stage === 'done' ? 'check' : stage === 'error' ? 'alert' : 'refresh'}/></span>
+        <div className="progress-text">
+          <strong>{stage === 'done' ? 'Inbox checked' : stage === 'error' ? 'Check failed' : progress.message || 'Checking your inbox'}</strong>
+          <span>
+            {stage === 'reading' && progress.to_read > 0 && `${progress.read || 0} of ${plural(progress.to_read, 'new email')} read · only mail since your last check`}
+            {stage === 'checking' && total > 0 && `${done} of ${plural(total, 'client email')} checked`}
+            {stage === 'checking' && total > 0 && progress.current && ` · now: ${progress.current}`}
+            {skipped > 0 && ` · skipped ${skipped} from non-clients`}
+            {stage === 'error' && progress.message}
+          </span>
+        </div>
+        {total > 0 && <span className="progress-count mono">{done}/{total}</span>}
+      </div>
+      <div className="progress"><i style={{ width: `${pct}%` }}/></div>
+      <ol className="progress-stages">
+        {STAGES.map((s, i) => <li key={s.id} className={i < stageIndex ? 'done' : i === stageIndex ? 'active' : ''}>{s.label}</li>)}
+      </ol>
+    </section>
+  )
+}
+
 /* ─── Shell ─── */
 
 function AccountMenu({ user, go, signOut }) {
@@ -575,8 +617,15 @@ function AccountMenu({ user, go, signOut }) {
 const PAGE_LABEL = { overview: 'Overview', inbox: 'Inbox', clients: 'Clients', billing: 'Plan & billing', settings: 'Settings' }
 
 export default function App() {
-  // Auth temporarily disabled: always use a demo user
-  const [currentUser, setCurrentUser] = useState({ user_id: 'demo-user', email: 'demo@skopli.local', name: 'Demo User' })
+  // Who is signed in. Not signed in (401) goes to the login page.
+  const [currentUser, setCurrentUser] = useState(null)
+  const [authProblem, setAuthProblem] = useState('')
+  useEffect(() => {
+    api.get('/auth/me').then(setCurrentUser).catch((e) => {
+      if (e.status === 401) window.location.replace('/login')
+      else setAuthProblem(e.message === 'Failed to fetch' ? 'Cannot reach the Skopli server. Is the backend running?' : e.message)
+    })
+  }, [])
   const [view, setViewState] = useState(() => {
     const hash = window.location.hash.slice(1)
     return VIEWS.includes(hash) ? hash : 'overview'
@@ -592,6 +641,7 @@ export default function App() {
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
   const [running, setRunning] = useState(false)
+  const [progress, setProgress] = useState(null)
   const [navOpen, setNavOpen] = useState(false)
   const [toast, setToast] = useState(null)
   const [theme, setThemeState] = useState(readTheme)
@@ -642,31 +692,52 @@ export default function App() {
   const selected = visible.find((r) => r.request_id === selectedId) || visible[0] || null
 
   const openEmail = (id, nextFilter) => { setSelectedId(id); go('inbox', nextFilter) }
-  const runCycle = async () => {
+  const summarize = useCallback((result) => {
+    const n = result?.actions_taken?.length || 0
+    const extras = result?.actions_taken?.filter((a) => a.scope_verdict === 'out_of_scope').length || 0
+    const skipped = (result?.skipped?.not_clients || 0) + (result?.skipped?.newsletters || 0)
+    const skippedNote = (skipped ? ` Skipped ${skipped} from non-clients.` : '') + (result?.skipped?.deferred ? ` ${result.skipped.deferred} more will be checked next time.` : '')
+    return n ? `Checked ${plural(n, 'client email')}${extras ? ` · caught ${plural(extras, 'billable extra')}` : ''}.${skippedNote}` : `No new client email.${skippedNote}`
+  }, [])
+
+  // Follow a running check until it finishes, updating the progress panel as it goes.
+  const watchCycle = useCallback(async () => {
     setRunning(true)
     try {
-      const result = await api.post('/cycles/run')
-      const n = result.actions_taken?.length || 0
-      const extras = result.actions_taken?.filter((a) => a.scope_verdict === 'out_of_scope').length || 0
-      const skipped = (result.skipped?.not_clients || 0) + (result.skipped?.newsletters || 0)
-      const skippedNote = skipped ? ` Skipped ${skipped} from non-clients.` : ''
-      showToast(n ? `Checked ${plural(n, 'client email')}${extras ? ` · caught ${plural(extras, 'billable extra')}` : ''}.${skippedNote}` : `No new client email.${skippedNote}`)
-      await refreshData()
-    } catch (e) {
-      if (e.status === 409) {
-        // A check is already running (another tab, or an earlier click). Wait for it, then show its results.
-        showToast('Still checking your inbox. Results will appear when it finishes.')
-        for (let i = 0; i < 120; i++) {
-          await new Promise((done) => setTimeout(done, 3000))
-          const status = await api.get('/cycles/status').catch(() => ({ running: false }))
-          if (!status.running) break
+      for (;;) {
+        const status = await api.get('/cycles/status').catch(() => null)
+        if (status) setProgress(status)
+        if (!status || !status.running) {
+          if (status?.stage === 'error') showToast(status.message || 'The check failed.', 'error')
+          else if (status?.stage === 'done') showToast(summarize(status.result))
+          break
         }
-        await refreshData()
-      } else {
-        showToast(e.message || 'Could not check the inbox.', 'error')
+        await new Promise((done) => setTimeout(done, 1000))
       }
-    } finally { setRunning(false) }
+      await refreshData()
+    } finally {
+      setRunning(false)
+      setTimeout(() => setProgress(null), 2500)
+    }
+  }, [refreshData, showToast, summarize])
+
+  const runCycle = async () => {
+    if (running) return
+    try {
+      await api.post('/cycles/run')
+    } catch (e) {
+      if (e.status !== 409) { showToast(e.message || 'Could not check the inbox.', 'error'); return }
+      // Already running (another tab or an earlier click): just follow that check.
+    }
+    watchCycle()
   }
+
+  // Reloading the page mid-check picks the progress back up.
+  useEffect(() => {
+    if (!currentUser) return
+    api.get('/cycles/status').then((s) => { if (s.running) watchCycle() }).catch(() => {})
+  }, [currentUser, watchCycle])
+
   const resolve = async (id, body) => {
     try { await api.post(`/escalations/${id}/resolve`, body); showToast(body.decision === 'billable' ? 'Recorded as a billable extra.' : 'Decision recorded.'); await refreshData() }
     catch (e) { showToast(e.message, 'error') }
@@ -675,8 +746,19 @@ export default function App() {
     try { await api.post(`/requests/${id}/price`, body); showToast('Price saved.'); await refreshData() }
     catch (e) { showToast(e.message, 'error') }
   }
-  const signOut = () => { api.post('/auth/logout').catch(() => {}); try { localStorage.removeItem('skopli_user') } catch { /* ignore */ } setCurrentUser(null) }
-  if (!currentUser) return <AuthView onLoginSuccess={(user) => { try { localStorage.setItem('skopli_user', JSON.stringify(user)) } catch { /* ignore */ } setCurrentUser(user) }} />
+  const signOut = async () => {
+    await api.post('/auth/logout').catch(() => {})
+    try { localStorage.removeItem('skopli_user') } catch { /* ignore */ }
+    window.location.href = '/login'
+  }
+  if (!currentUser) {
+    return (
+      <div className="boot">
+        <span className="brand-mark">s</span>
+        {authProblem ? <><p>{authProblem}</p><button className="btn" onClick={() => window.location.reload()}>Try again</button></> : <p className="muted">Loading your workspace…</p>}
+      </div>
+    )
+  }
 
   const counts = { inbox: lists.attention.length }
   const navButton = (item) => (
@@ -711,12 +793,13 @@ export default function App() {
           <div className="topbar-right">
             <label className="search"><Icon name="search"/><input value={search} onChange={(e) => { setSearch(e.target.value); if (view !== 'inbox') go('inbox') }} placeholder="Search emails and clients" aria-label="Search emails"/></label>
             <button className="btn primary" onClick={runCycle} disabled={running} title="Check the inbox for new client email">
-              <span className={running ? 'spin' : ''} style={{ display: 'grid' }}><Icon name={running ? 'refresh' : 'play'}/></span><span className="run-label">{running ? 'Checking…' : 'Check inbox'}</span>
+              <span className={running ? 'spin' : ''} style={{ display: 'grid' }}><Icon name={running ? 'refresh' : 'play'}/></span><span className="run-label">{running ? (progress?.total ? `Checking ${progress.done || 0} of ${progress.total}` : 'Reading inbox…') : 'Check inbox'}</span>
             </button>
           </div>
         </header>
 
         <main className="content">
+          {progress && <CycleProgress progress={progress}/>}
           {view === 'overview' && <OverviewPage user={currentUser} requests={requests} lists={lists} summary={summary} clients={clients} emailStatus={emailStatus} escalationFor={escalationFor} openEmail={openEmail} go={go} runCycle={runCycle} running={running}/>}
           {view === 'inbox' && <InboxPage filter={filter} setFilter={setFilter} lists={lists} visible={visible} loading={loading} selected={selected} setSelectedId={setSelectedId} escalationFor={escalationFor} drafts={drafts} onResolve={resolve} onPrice={price} showToast={showToast} runCycle={runCycle} running={running} search={search}/>}
           {view === 'clients' && <ClientsPage clients={clients} summary={summary} reload={refreshData} showToast={showToast}/>}

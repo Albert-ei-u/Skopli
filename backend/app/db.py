@@ -207,6 +207,15 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     """)
+    # 10. mailbox_memory: where reading stopped, so each check only reads new mail
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS mailbox_memory (
+        owner_user_id TEXT PRIMARY KEY,
+        memory TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
     # 9. seen_emails: messages already handled (processed or skipped), so a check never repeats one
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS seen_emails (
@@ -417,7 +426,7 @@ def save_all_state(state: Dict[str, Any], user_id: str = DEFAULT_SCOPE):
 
 def reset_db_to_demo(user_id: str = DEFAULT_SCOPE):
     conn = get_connection()
-    for table in ("requests", "escalations", "drafts", "deliverables", "seen_emails"):
+    for table in ("requests", "escalations", "drafts", "deliverables", "seen_emails", "mailbox_memory"):
         conn.execute(f"DELETE FROM {table} WHERE owner_user_id = ?", (user_id,))
     conn.commit()
     conn.close()
@@ -474,5 +483,19 @@ def get_seen_keys(user_id: str) -> set:
 def mark_seen(user_id: str, message_key: str, outcome: str):
     conn = get_connection()
     conn.execute("INSERT OR IGNORE INTO seen_emails (owner_user_id, message_key, outcome) VALUES (?, ?, ?)", (user_id, message_key, outcome))
+    conn.commit()
+    conn.close()
+
+# --- Mailbox memory (incremental reading) ---
+def get_mailbox_memory(user_id: str) -> Dict[str, Any]:
+    conn = get_connection()
+    row = conn.execute("SELECT memory FROM mailbox_memory WHERE owner_user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    return json.loads(row["memory"]) if row else {}
+
+def save_mailbox_memory(user_id: str, memory: Dict[str, Any]):
+    conn = get_connection()
+    conn.execute("DELETE FROM mailbox_memory WHERE owner_user_id = ?", (user_id,))
+    conn.execute("INSERT INTO mailbox_memory (owner_user_id, memory) VALUES (?, ?)", (user_id, json.dumps(memory)))
     conn.commit()
     conn.close()

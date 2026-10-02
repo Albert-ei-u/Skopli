@@ -20,7 +20,7 @@ except ImportError:
 from app.agent.system_prompt import SYSTEM_PROMPT
 from app.agent import tools
 from app import scope
-from app.db import list_clients, increment_revisions_used, get_seen_keys, mark_seen
+from app.db import list_clients, increment_revisions_used, get_seen_keys, mark_seen, get_mailbox_memory, save_mailbox_memory
 from app.schemas import RequestItem, RequestType
 from app.state import load_state, save_state, current_user_id
 from app.mock_data.inbox_client import fetch_unprocessed_emails, mark_as_processed
@@ -91,6 +91,8 @@ class EmailContext:
         return display.split()[0] if display and "@" not in display else ""
 
 
+# Mark client emails as read in the mailbox once Skopli has checked them (newsletters/non-clients stay unread).
+MARK_CHECKED_AS_READ = os.environ.get("MARK_CHECKED_AS_READ", "true").lower() == "true"
 MAX_PARALLEL_EMAILS = int(os.environ.get("MAX_PARALLEL_EMAILS", "4"))
 QUOTA_COOLDOWN_SECONDS = 60 * 60
 NETWORK_COOLDOWN_SECONDS = 5 * 60
@@ -112,6 +114,7 @@ class MultiProviderAgent:
     def process_email(self, ctx: EmailContext, req_type: RequestType) -> str:
         # Payments always go to the human; no model gets to decide on money.
         if req_type == RequestType.payment:
+            ctx.check = {**ctx.check, "verdict": None}  # money questions aren't about scope; no scope label
             return self._execute_tool("escalate_to_human", {
                 "reason": "Payment", "urgency": "urgent",
                 "human_prompt": f"{ctx.client_name} wrote about payment: “{ctx.email['subject']}”. How do you want to respond?",
@@ -313,7 +316,9 @@ def categorize_request_type(email: Dict) -> RequestType:
     return RequestType.new_task
 
 
-def process_cycle(email_address: str = None, app_password: str = None, user_id: str = None, stats: Optional[Dict] = None):
+def process_cycle(email_address: str = None, app_password: str = None, user_id: str = None, stats: Optional[Dict] = None, progress=None):
+    """Check new client email. `progress(**fields)` is called as the check moves along, for live status in the app."""
+    report = progress or (lambda **_: None)
     user_id = user_id or current_user_id()
     agent = MultiProviderAgent()
     clients = list_clients(user_id)
@@ -323,15 +328,18 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
     live_mode = bool(live_user and live_pwd and "your_" not in live_user)
 
     skipped = {"newsletters": 0, "not_clients": 0}
+    report(stage="reading", message="Reading your inbox")
     if live_mode:
         print(f"[Live Mode] Fetching live unread emails for {live_user}...")
         from app.live_clients.email_client import fetch_live_unread_emails
+        memory = get_mailbox_memory(user_id)
         emails = fetch_live_unread_emails(
             user=live_user, pwd=live_pwd, imap_url=os.environ.get("IMAP_SERVER", "imap.gmail.com"),
             already_seen=get_seen_keys(user_id),
             is_wanted=lambda sender: scope.match_client(clients, sender, sender) is not None,
-            stats=skipped,
+            stats=skipped, memory=memory, progress=report,
         )
+        save_mailbox_memory(user_id, memory)
     else:
         emails = fetch_unprocessed_emails()
 
@@ -355,12 +363,17 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
         req.update({"sender": sender, "body": email.get("body", ""), "client_id": client["client_id"] if client else None, "created_at": datetime.utcnow().isoformat()})
         jobs.append((email, client, client_name, req_type, req))
 
+    report(stage="checking", message=f"Found {len(jobs)} new client email{'s' if len(jobs) != 1 else ''}" if jobs else "No new client email",
+           total=len(jobs), done=0, skipped=dict(skipped))
+    progress_lock = threading.Lock()
+    finished = {"n": 0}
     if jobs:
         state = load_state()
         state["requests"].extend(job[4] for job in jobs)
         save_state(state)
 
     def handle(email, client, client_name, req_type, req):
+        report(current=client_name, message=f"Checking {client_name}: {email['subject'][:60]}")
         # Re-check against the latest client record: an earlier email in this check may have used a revision.
         check = scope.rule_check(client, email["subject"], email.get("body", ""))
         action = agent.process_email(EmailContext(email, req["request_id"], client_name, client, check), req_type)
@@ -371,8 +384,12 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
                 client["revisions_used"] = int(client.get("revisions_used") or 0) + 1
             if live_mode:
                 mark_seen(user_id, email["id"], "processed")
+                checked_uids.append(email.get("uid"))
             else:
                 mark_as_processed(email["id"])
+        with progress_lock:
+            finished["n"] += 1
+            report(done=finished["n"], current=client_name, message=f"Checked {email['subject'][:60]}")
         return {"email_id": email["id"], "subject": email["subject"], "client": client_name, "scope_verdict": final.get("scope_verdict"), "action": action}
 
     # One worker per client (a client's emails stay in order, so revision counts are right); clients run in parallel.
@@ -384,6 +401,7 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
         return [handle(*job) for job in client_jobs]
 
     pending_drafts = []
+    checked_uids = []  # live emails fully checked; marked as read in the mailbox at the end
     drafts_token = tools.pending_drafts.set(pending_drafts)
     try:
         with ThreadPoolExecutor(max_workers=max(1, min(MAX_PARALLEL_EMAILS, len(by_client) or 1))) as pool:
@@ -396,7 +414,13 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
 
     if pending_drafts and live_mode:
         from app.live_clients.email_client import save_draft_replies
+        report(stage="saving", message=f"Saving {len(pending_drafts)} draft repl{'ies' if len(pending_drafts) != 1 else 'y'} to Gmail")
         save_draft_replies(pending_drafts)
+
+    if checked_uids and live_mode and MARK_CHECKED_AS_READ:
+        from app.live_clients.email_client import mark_emails_read
+        report(stage="saving", message=f"Marking {len(checked_uids)} checked email{'s' if len(checked_uids) != 1 else ''} as read")
+        mark_emails_read(checked_uids)
 
     if stats is not None:
         stats.update(skipped)

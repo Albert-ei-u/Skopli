@@ -1,10 +1,13 @@
 import os
 from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response, Cookie
+from fastapi.responses import RedirectResponse
+from urllib.parse import quote
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Any, Dict, Optional
 import uuid
 import threading
+import time
 import json
 from pathlib import Path
 
@@ -18,6 +21,7 @@ from app.schemas import (
     UserSignup, UserLogin, UserResponse, AuthResponse
 )
 from app.auth import signup_user, login_user, get_user_by_token, logout_user
+from app import oauth
 from app.live_clients.email_client import get_credentials, test_email_connection
 
 app = FastAPI(title="Skopli Agent API")
@@ -25,10 +29,10 @@ SESSION_MAX_AGE = 7 * 24 * 60 * 60
 COOKIE_SECURE = os.getenv("ENVIRONMENT", "development").lower() == "production"
 COOKIE_SAMESITE = "none" if COOKIE_SECURE else "lax"
 
-AUTH_DISABLED = os.getenv("AUTH_DISABLED", "true").lower() == "true"
+AUTH_DISABLED = os.getenv("AUTH_DISABLED", "false").lower() == "true"
 DEMO_USER = {"user_id": "demo-user", "email": "demo@skopli.local", "name": "Demo User"}
 
-def get_current_user(authorization: Optional[str] = Header(None), session: Optional[str] = Cookie(None)):
+def get_current_user(authorization: Optional[str] = Header(None), session: Optional[str] = Cookie(None, alias="skopli_session")):
     if AUTH_DISABLED:
         return DEMO_USER
     authorization = authorization or (f"Bearer {session}" if session else None)
@@ -85,7 +89,7 @@ def login(req: UserLogin, response: Response):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
 @app.post("/auth/logout")
-def logout(response: Response, authorization: Optional[str] = Header(None), session: Optional[str] = Cookie(None)):
+def logout(response: Response, authorization: Optional[str] = Header(None), session: Optional[str] = Cookie(None, alias="skopli_session")):
     if authorization and authorization.startswith("Bearer "):
         logout_user(authorization[7:].strip())
     elif session:
@@ -93,31 +97,94 @@ def logout(response: Response, authorization: Optional[str] = Header(None), sess
     response.delete_cookie("skopli_session", path="/")
     return {"status": "signed_out"}
 
+# ── Sign in with Google / GitHub ────────────────────────────
+OAUTH_STATE_COOKIE = "skopli_oauth_state"
+
+def _login_redirect(message: str) -> RedirectResponse:
+    return RedirectResponse(f"{oauth.FRONTEND_URL}/login?error={quote(message)}", status_code=303)
+
+@app.get("/auth/providers")
+def auth_providers():
+    """Which social sign-in buttons are set up on this server."""
+    return oauth.configured()
+
+@app.get("/auth/oauth/{provider}/start")
+def oauth_start(provider: str):
+    if provider not in oauth.PROVIDERS:
+        raise HTTPException(status_code=404, detail="Unknown sign-in provider.")
+    if not oauth.configured()[provider]:
+        return _login_redirect(f"{provider.title()} sign-in isn't set up yet. Use your email and password for now.")
+    state = f"{provider}:{oauth.secrets.token_urlsafe(24)}"
+    response = RedirectResponse(oauth.authorize_url(provider, state), status_code=303)
+    # Lax (not None): the provider sends the user back with a top-level navigation, which carries Lax cookies.
+    response.set_cookie(OAUTH_STATE_COOKIE, state, max_age=600, httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/auth/oauth")
+    return response
+
+@app.get("/auth/oauth/{provider}/callback")
+def oauth_callback(provider: str, code: Optional[str] = None, state: Optional[str] = None, error: Optional[str] = None,
+                   expected_state: Optional[str] = Cookie(None, alias=OAUTH_STATE_COOKIE)):
+    if provider not in oauth.PROVIDERS:
+        raise HTTPException(status_code=404, detail="Unknown sign-in provider.")
+    if error:
+        return _login_redirect("Sign-in was cancelled.")
+    # The state must match the one we set, so a link from someone else can't sign you in to their account.
+    if not code or not state or not expected_state or not oauth.secrets.compare_digest(state, expected_state):
+        return _login_redirect("Sign-in expired. Please try again.")
+    try:
+        user, token = oauth.finish_sign_in(provider, code)
+    except oauth.OAuthError as e:
+        return _login_redirect(str(e))
+    except Exception as e:
+        print(f"[OAuth Error] {provider}: {e}")
+        return _login_redirect("Something went wrong signing you in. Please try again.")
+    response = RedirectResponse(f"{oauth.FRONTEND_URL}/app", status_code=303)
+    response.set_cookie("skopli_session", token, max_age=SESSION_MAX_AGE, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/")
+    response.delete_cookie(OAUTH_STATE_COOKIE, path="/auth/oauth")
+    return response
+
 @app.get("/auth/me", response_model=UserResponse)
 def get_me(user: Dict[str, Any] = Depends(get_current_user)):
     return user
 
 _cycle_locks: Dict[str, threading.Lock] = {}
 
+# Live progress of each user's check, read by the app while it runs.
+_cycle_progress: Dict[str, Dict[str, Any]] = {}
+
+def _cycle_worker(user_id: str, lock: threading.Lock):
+    progress = _cycle_progress[user_id]
+    def report(**fields):
+        progress.update(fields)
+    context_token = set_current_user(user_id)
+    try:
+        stats = {}
+        actions = process_cycle(user_id=user_id, stats=stats, progress=report)
+        report(stage="done", message="Done", result={"actions_taken": actions, "skipped": stats})
+    except Exception as e:
+        print(f"[Cycle Error] {e}")
+        report(stage="error", message="The check failed. Please try again.", error=str(e)[:200])
+    finally:
+        progress["running"] = False
+        progress["finished_at"] = time.time()
+        reset_current_user(context_token)
+        lock.release()
+
 @app.get("/cycles/status")
 def cycle_status(user: Dict[str, Any] = Depends(get_current_user)):
-    lock = _cycle_locks.get(user["user_id"])
-    return {"running": bool(lock and lock.locked())}
+    return _cycle_progress.get(user["user_id"]) or {"running": False, "stage": "idle"}
 
 @app.post("/cycles/run")
 def run_cycle(user: Dict[str, Any] = Depends(get_current_user)):
+    """Start a check in the background; poll /cycles/status for progress and the result."""
     # State is saved by rewriting the user's rows, so two overlapping cycles would overwrite each other.
-    lock = _cycle_locks.setdefault(user["user_id"], threading.Lock())
+    uid = user["user_id"]
+    lock = _cycle_locks.setdefault(uid, threading.Lock())
     if not lock.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="A cycle is already running. Wait for it to finish.")
-    context_token = set_current_user(user["user_id"])
-    try:
-        stats = {}
-        actions = process_cycle(user_id=user["user_id"], stats=stats)
-    finally:
-        reset_current_user(context_token)
-        lock.release()
-    return {"status": "success", "actions_taken": actions, "skipped": stats}
+        raise HTTPException(status_code=409, detail="A check is already running.")
+    _cycle_progress[uid] = {"running": True, "stage": "connecting", "message": "Connecting to your inbox", "started_at": time.time(),
+                            "total": 0, "done": 0, "current": None, "skipped": {}, "result": None, "error": None}
+    threading.Thread(target=_cycle_worker, args=(uid, lock), daemon=True).start()
+    return {"status": "started"}
 
 @app.get("/requests", response_model=List[RequestItem])
 def get_requests(user: Dict[str, Any] = Depends(get_current_user)):

@@ -27,85 +27,135 @@ def _message_key(msg, uid: str) -> str:
     """Stable id for de-duplication: the Message-ID header, or the IMAP UID as a fallback."""
     return (msg.get("Message-ID") or "").strip() or f"uid:{uid}"
 
+def _read_body(msg) -> str:
+    body = ""
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_type() == "text/plain" and "attachment" not in str(part.get("Content-Disposition")):
+                payload = part.get_payload(decode=True)
+                if payload:
+                    body += payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            body = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+    return body.strip()
+
 def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = None, imap_url: str = "imap.gmail.com",
                              already_seen: Optional[set] = None, limit: int = MAX_EMAILS_PER_CHECK,
-                             is_wanted=None, stats: Optional[Dict] = None) -> List[Dict]:
-    """Return up to `limit` new unread emails, newest first, WITHOUT marking them as read.
+                             is_wanted=None, stats: Optional[Dict] = None,
+                             memory: Optional[Dict] = None, progress=None) -> List[Dict]:
+    """Return up to `limit` new unread client emails, newest first, WITHOUT marking them as read.
 
-    The mailbox is opened read-only and messages are fetched with BODY.PEEK, so the
-    user's inbox looks exactly as it did before. `already_seen` holds message keys
-    Skopli handled on earlier checks; those are skipped. `is_wanted(sender)` decides from
-    the From header alone whether a message is worth downloading (i.e. it is from a client);
-    unwanted mail is counted in `stats` but not remembered, so adding a client later
-    picks up their unread email on the next check.
+    The mailbox is opened read-only and messages are fetched with BODY.PEEK, so the inbox looks
+    exactly as before. `memory` (updated in place, saved by the caller) makes reading incremental:
+
+      last_uid     Gmail numbers messages in arrival order; only messages newer than this are read.
+      uidvalidity  if Gmail renumbers the mailbox, memory is reset and everything is re-read once.
+      parked       unread messages that were read but not processed, with their sender:
+                   "not_clients"/"newsletters" are reconsidered when their sender becomes a client,
+                   "deferred" (client mail beyond `limit`) is always picked up on the next check.
+                   Entries disappear once the message is read in Gmail or falls out of the window.
+
+    `already_seen` holds message keys Skopli already processed; those are never returned again.
+    `progress(**fields)` receives reading progress for the live status in the app.
     """
     if not user or not pwd:
         user, pwd, imap_url = get_credentials()
     if not user or not pwd:
         return []
     already_seen = already_seen or set()
+    memory = memory if memory is not None else {}
+    report = progress or (lambda **_: None)
+    wanted = is_wanted or (lambda _sender: True)
 
     try:
         mail = imaplib.IMAP4_SSL(imap_url)
         mail.login(user, pwd)
         mail.select('inbox', readonly=True)
 
+        uidvalidity = (mail.response('UIDVALIDITY')[1] or [b""])[0]
+        uidvalidity = uidvalidity.decode() if isinstance(uidvalidity, bytes) else str(uidvalidity or "")
+        if memory.get("uidvalidity") != uidvalidity:
+            memory.update({"uidvalidity": uidvalidity, "last_uid": 0, "parked": {}})
+        last_uid = int(memory.get("last_uid") or 0)
+        parked = memory.setdefault("parked", {})
+
         since = (datetime.utcnow() - timedelta(days=LOOKBACK_DAYS)).strftime("%d-%b-%Y")
         status, response = mail.uid('search', None, 'UNSEEN', 'SINCE', since)
-        uids = list(reversed(response[0].split()))  # newest first
+        unread = {int(u) for u in response[0].split()}
 
-        # One round trip for the headers of every candidate (fetching them one by one took minutes).
-        headers_by_uid = {}
-        for i in range(0, len(uids), HEADER_BATCH):
-            batch = b",".join(uids[i:i + HEADER_BATCH]).decode()
-            status, data = mail.uid('fetch', batch, f'(UID BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])')
+        # Forget parked messages that were read in Gmail or are now older than the window.
+        for uid in [u for u in parked if int(u) not in unread]:
+            del parked[uid]
+
+        new_uids = sorted((u for u in unread if u > last_uid), reverse=True)
+        report(stage="reading", message=f"Reading {len(new_uids)} new email{'s' if len(new_uids) != 1 else ''}" if new_uids else "No new email since your last check",
+               read=0, to_read=len(new_uids))
+
+        # Headers only, in batches: enough to know the sender and skip non-client mail cheaply.
+        candidates = []  # (uid, key)
+        for i in range(0, len(new_uids), HEADER_BATCH):
+            batch = new_uids[i:i + HEADER_BATCH]
+            status, data = mail.uid('fetch', ",".join(map(str, batch)), f'(UID BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])')
             for part in data or []:
-                if isinstance(part, tuple):
-                    match = re.search(rb"UID (\d+)", part[0])
-                    if match:
-                        headers_by_uid[match.group(1)] = email.message_from_bytes(part[1])
+                if not isinstance(part, tuple):
+                    continue
+                match = re.search(rb"UID (\d+)", part[0])
+                if not match:
+                    continue
+                uid, headers = int(match.group(1)), email.message_from_bytes(part[1])
+                key = _message_key(headers, str(uid))
+                if key in already_seen:
+                    continue
+                sender = _decode(headers.get('From'))
+                if wanted(sender):
+                    candidates.append((uid, key, sender))
+                else:
+                    reason = "newsletters" if is_bulk_mail(headers, sender) else "not_clients"
+                    parked[str(uid)] = {"key": key, "sender": sender, "reason": reason}
+                    if stats is not None:
+                        stats[reason] = stats.get(reason, 0) + 1
+            report(read=min(i + HEADER_BATCH, len(new_uids)))
+        if new_uids:
+            memory["last_uid"] = max(last_uid, new_uids[0])
+
+        # Parked mail that now matters: deferred client mail, or senders added as clients since.
+        for uid, entry in list(parked.items()):
+            if entry["key"] in already_seen:
+                del parked[uid]
+            elif entry["reason"] == "deferred" or wanted(entry["sender"]):
+                candidates.append((int(uid), entry["key"], entry["sender"]))
+                del parked[uid]
+
+        candidates.sort(reverse=True)  # newest first
+        for uid, key, sender in candidates[limit:]:
+            parked[str(uid)] = {"key": key, "sender": sender, "reason": "deferred"}
+        candidates = candidates[:limit]
+        # Park the chosen ones too until their text is downloaded, so a dropped connection loses nothing.
+        for uid, key, sender in candidates:
+            parked[str(uid)] = {"key": key, "sender": sender, "reason": "deferred"}
+
+        if stats is not None:
+            # Deferred = client mail left for the next check (the ones being processed now are excluded).
+            stats["deferred"] = sum(1 for e in parked.values() if e["reason"] == "deferred") - len(candidates)
+            stats["new_read"] = len(new_uids)
 
         parsed_emails = []
-        for uid in uids:
-            if len(parsed_emails) >= limit:
-                break
-            headers = headers_by_uid.get(uid)
-            if headers is None:
+        for uid, key, _sender in candidates:
+            status, data = mail.uid('fetch', str(uid), '(BODY.PEEK[])')
+            if not data or not isinstance(data[0], tuple):
                 continue
-            key = _message_key(headers, uid.decode())
-            if key in already_seen:
-                continue
-            sender_header = _decode(headers.get('From'))
-            if is_wanted and not is_wanted(sender_header):
-                if stats is not None:
-                    reason = "newsletters" if is_bulk_mail(headers, sender_header) else "not_clients"
-                    stats[reason] = stats.get(reason, 0) + 1
-                continue
-
-            status, data = mail.uid('fetch', uid, '(BODY.PEEK[])')
             msg = email.message_from_bytes(data[0][1])
-            subject = _decode(msg.get('Subject')) or 'No Subject'
             sender = _decode(msg.get('From')) or 'Unknown Sender'
-            date = msg.get('Date', datetime.utcnow().isoformat())
-
-            body = ""
-            if msg.is_multipart():
-                for part in msg.walk():
-                    if part.get_content_type() == "text/plain" and "attachment" not in str(part.get("Content-Disposition")):
-                        payload = part.get_payload(decode=True)
-                        if payload:
-                            body += payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-            else:
-                payload = msg.get_payload(decode=True)
-                if payload:
-                    body = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
-
+            parked.pop(str(uid), None)
             parsed_emails.append({
                 "id": key,
+                "uid": uid,
                 "client": sender,
-                "subject": subject,
-                "body": body.strip(),
-                "date": date,
+                "subject": _decode(msg.get('Subject')) or 'No Subject',
+                "body": _read_body(msg),
+                "date": msg.get('Date', datetime.utcnow().isoformat()),
                 "processed": False,
                 "bulk": is_bulk_mail(msg, sender),
             })
@@ -158,6 +208,23 @@ def _draft_message(user: str, original_sender: str, subject: str, reply_body: st
     msg['Date'] = formatdate(localtime=True)
     msg.set_content(reply_body)
     return str(msg).encode('utf-8')
+
+def mark_emails_read(uids: List[int]) -> int:
+    """Mark the given inbox messages as read in the user's mailbox."""
+    user, pwd, imap_url = get_credentials()
+    uids = [int(u) for u in uids if u]
+    if not uids or not user or not pwd:
+        return 0
+    try:
+        mail = imaplib.IMAP4_SSL(imap_url)
+        mail.login(user, pwd)
+        mail.select('inbox')  # writable this time: setting a flag is the whole point
+        mail.uid('store', ",".join(map(str, uids)), '+FLAGS', r'(\Seen)')
+        mail.logout()
+        return len(uids)
+    except Exception as e:
+        print(f"[Live Email Error] Could not mark {len(uids)} emails as read: {e}")
+        return 0
 
 def save_draft_replies(drafts: List[tuple]) -> int:
     """Save several (recipient, subject, body) drafts to the Drafts folder over a single connection."""

@@ -445,6 +445,47 @@ details[open].case-section summary::after { content: '−'; }
   .run-label { display: none; }
   .case-head { flex-direction: column-reverse; }
 }
+/* ─── Paged case file ─── */
+.casefile.paged { display: flex; flex-direction: column; overflow: hidden; }
+.case-tabs { display: flex; gap: 2px; padding: 0 14px; border-bottom: 1px solid var(--rule); overflow-x: auto; scrollbar-width: none; flex: none; }
+.case-tabs::-webkit-scrollbar { display: none; }
+.case-tab { position: relative; display: inline-flex; align-items: center; gap: 7px; height: 42px; padding: 0 10px; font-size: 13px; font-weight: 500; color: var(--ink-3); white-space: nowrap; }
+.case-tab .mono { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; background: var(--sunk); color: var(--ink-2); }
+.case-tab:hover { color: var(--ink); }
+.case-tab.active { color: var(--ink); }
+.case-tab.active .mono { background: var(--ink); color: var(--bg); }
+.case-tab.active::after { content: ''; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--ink); }
+.case-page { padding: 20px 22px; flex: 1; min-height: 0; overflow-y: auto; animation: toast .2s ease both; }
+.case-page-action { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.case-page .original { margin-top: 0; }
+.case-nav { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--rule); background: var(--panel-2); flex: none; }
+.case-nav .btn { max-width: 42%; overflow: hidden; text-overflow: ellipsis; }
+
+/* ─── Check progress ─── */
+.progress-card { padding: 16px 18px; display: grid; gap: 12px; border-color: var(--ink); animation: toast .25s ease both; }
+.progress-card.finished { border-color: var(--inscope); }
+.progress-card.failed { border-color: var(--billable); }
+.progress-top { display: flex; align-items: center; gap: 12px; }
+.progress-top svg { width: 18px; height: 18px; }
+.progress-card.finished .progress-top { color: var(--inscope); }
+.progress-card.failed .progress-top { color: var(--billable); }
+.progress-text { display: grid; min-width: 0; flex: 1; }
+.progress-text strong { font-size: 14px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.progress-text span { font-size: 12.5px; color: var(--ink-3); }
+.progress-count { font-size: 18px; font-weight: 600; }
+.progress-card .progress { margin: 0; }
+.progress-card .progress i { background: var(--ink); transition: width .6s ease; }
+.progress-card.finished .progress i { background: var(--inscope); }
+.progress-stages { list-style: none; display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: var(--ink-3); }
+.progress-stages li::before { content: '○ '; }
+.progress-stages li.active { color: var(--ink); font-weight: 600; }
+.progress-stages li.active::before { content: '● '; color: var(--billable); }
+.progress-stages li.done { color: var(--inscope); }
+.progress-stages li.done::before { content: '✓ '; }
+
+/* ─── Boot screen (while checking who is signed in) ─── */
+.boot { min-height: 100vh; display: grid; place-content: center; justify-items: center; gap: 14px; text-align: center; padding: 24px; }
+
 /* ─── Pagination ─── */
 .pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-top: 1px solid var(--rule); background: var(--panel-2); border-radius: 0 0 var(--radius) var(--radius); font-size: 12.5px; }
 .pagination .pages { display: flex; align-items: center; gap: 4px; }

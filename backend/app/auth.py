@@ -67,7 +67,7 @@ def create_token(user_id: str) -> str:
 
 
 def get_user_by_token(token: str) -> Optional[Dict[str, Any]]:
-    if SUPABASE_ENABLED:
+    if SUPABASE_ENABLED and not token.startswith("skopli_"):
         try:
             payload = _supabase_auth("GET", "/auth/v1/user", token=token)
             return _supabase_user(payload)
