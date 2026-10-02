@@ -445,6 +445,13 @@ details[open].case-section summary::after { content: '−'; }
   .run-label { display: none; }
   .case-head { flex-direction: column-reverse; }
 }
+/* ─── Pagination ─── */
+.pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-top: 1px solid var(--rule); background: var(--panel-2); border-radius: 0 0 var(--radius) var(--radius); font-size: 12.5px; }
+.pagination .pages { display: flex; align-items: center; gap: 4px; }
+.pagination .page { min-width: 30px; padding: 0 8px; font-family: var(--mono); }
+.pagination .gap { color: var(--ink-3); padding: 0 4px; }
+@media (max-width: 480px) { .pagination { justify-content: center; } .pagination .page:not(.primary) { display: none; } }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }

@@ -1,4 +1,5 @@
 import os
+import re
 import imaplib
 import smtplib
 import email
@@ -18,6 +19,8 @@ def get_credentials():
     )
 
 MAX_EMAILS_PER_CHECK = 10
+HEADER_BATCH = 50
+HEADER_FIELDS = "FROM MESSAGE-ID LIST-UNSUBSCRIBE LIST-ID PRECEDENCE AUTO-SUBMITTED"
 LOOKBACK_DAYS = 14
 
 def _message_key(msg, uid: str) -> str:
@@ -25,12 +28,16 @@ def _message_key(msg, uid: str) -> str:
     return (msg.get("Message-ID") or "").strip() or f"uid:{uid}"
 
 def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = None, imap_url: str = "imap.gmail.com",
-                             already_seen: Optional[set] = None, limit: int = MAX_EMAILS_PER_CHECK) -> List[Dict]:
+                             already_seen: Optional[set] = None, limit: int = MAX_EMAILS_PER_CHECK,
+                             is_wanted=None, stats: Optional[Dict] = None) -> List[Dict]:
     """Return up to `limit` new unread emails, newest first, WITHOUT marking them as read.
 
     The mailbox is opened read-only and messages are fetched with BODY.PEEK, so the
     user's inbox looks exactly as it did before. `already_seen` holds message keys
-    Skopli handled on earlier checks; those are skipped.
+    Skopli handled on earlier checks; those are skipped. `is_wanted(sender)` decides from
+    the From header alone whether a message is worth downloading (i.e. it is from a client);
+    unwanted mail is counted in `stats` but not remembered, so adding a client later
+    picks up their unread email on the next check.
     """
     if not user or not pwd:
         user, pwd, imap_url = get_credentials()
@@ -47,16 +54,32 @@ def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = No
         status, response = mail.uid('search', None, 'UNSEEN', 'SINCE', since)
         uids = list(reversed(response[0].split()))  # newest first
 
+        # One round trip for the headers of every candidate (fetching them one by one took minutes).
+        headers_by_uid = {}
+        for i in range(0, len(uids), HEADER_BATCH):
+            batch = b",".join(uids[i:i + HEADER_BATCH]).decode()
+            status, data = mail.uid('fetch', batch, f'(UID BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])')
+            for part in data or []:
+                if isinstance(part, tuple):
+                    match = re.search(rb"UID (\d+)", part[0])
+                    if match:
+                        headers_by_uid[match.group(1)] = email.message_from_bytes(part[1])
+
         parsed_emails = []
         for uid in uids:
             if len(parsed_emails) >= limit:
                 break
-            # Headers first (cheap) so already-handled mail is skipped without downloading bodies.
-            status, data = mail.uid('fetch', uid, '(BODY.PEEK[HEADER])')
-            if not data or not isinstance(data[0], tuple):
+            headers = headers_by_uid.get(uid)
+            if headers is None:
                 continue
-            key = _message_key(email.message_from_bytes(data[0][1]), uid.decode())
+            key = _message_key(headers, uid.decode())
             if key in already_seen:
+                continue
+            sender_header = _decode(headers.get('From'))
+            if is_wanted and not is_wanted(sender_header):
+                if stats is not None:
+                    reason = "newsletters" if is_bulk_mail(headers, sender_header) else "not_clients"
+                    stats[reason] = stats.get(reason, 0) + 1
                 continue
 
             status, data = mail.uid('fetch', uid, '(BODY.PEEK[])')

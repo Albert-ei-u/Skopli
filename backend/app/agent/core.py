@@ -269,10 +269,16 @@ def parse_meeting_slot(body: str, sent: Optional[str]) -> Optional[tuple]:
     return (base + timedelta(days=ahead)).strftime("%Y-%m-%d"), f"{hour:02d}:{minute:02d}"
 
 
+# About money owed between client and freelancer, not features like "online payments".
+PAYMENT_PATTERN = (
+    r"\b(invoices?|overdue|refunds?|billing|late payment|payment (is |was |will be )?(due|late|delayed|reminder)"
+    r"|(delay|postpone|hold|withhold)\w* (the |our |your )?payments?|pay (you|the invoice|later|in \d+)|paid (you|the invoice))\b"
+)
+
 def categorize_request_type(email: Dict) -> RequestType:
     subject = email["subject"].lower()
     text = f"{subject} {email.get('body', '')}".lower()
-    if re.search(r"\b(invoice|payment|pay|paid|overdue|refund|billing)\b", text):
+    if re.search(PAYMENT_PATTERN, text):
         return RequestType.payment
     if re.search(r"\b(meet|meeting|call|chat|schedule|calendar|zoom|available|free on)\b", subject) or re.search(r"\bare you (free|available)\b", text):
         return RequestType.scheduling
@@ -293,26 +299,29 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
     live_pwd = app_password or os.environ.get("EMAIL_APP_PASSWORD")
     live_mode = bool(live_user and live_pwd and "your_" not in live_user)
 
+    skipped = {"newsletters": 0, "not_clients": 0}
     if live_mode:
         print(f"[Live Mode] Fetching live unread emails for {live_user}...")
         from app.live_clients.email_client import fetch_live_unread_emails
-        emails = fetch_live_unread_emails(user=live_user, pwd=live_pwd, imap_url=os.environ.get("IMAP_SERVER", "imap.gmail.com"), already_seen=get_seen_keys(user_id))
+        emails = fetch_live_unread_emails(
+            user=live_user, pwd=live_pwd, imap_url=os.environ.get("IMAP_SERVER", "imap.gmail.com"),
+            already_seen=get_seen_keys(user_id),
+            is_wanted=lambda sender: scope.match_client(clients, sender, sender) is not None,
+            stats=skipped,
+        )
     else:
         emails = fetch_unprocessed_emails()
 
     actions_taken = []
-    skipped = {"newsletters": 0, "not_clients": 0}
     for email in emails:
         sender = email.get("client", "Unknown")
         client = scope.match_client(clients, sender, sender)
         if not client:
             # Only client email is Skopli's business. Newsletters, notifications and mail from
             # anyone who isn't a client are left untouched (and stay unread in the mailbox).
-            reason = "newsletters" if email.get("bulk") else "not_clients"
-            skipped[reason] += 1
-            if live_mode:
-                mark_seen(user_id, email["id"], f"skipped:{reason}")
-            else:
+            # (Live mail from non-clients is already filtered out while fetching.)
+            skipped["newsletters" if email.get("bulk") else "not_clients"] += 1
+            if not live_mode:
                 mark_as_processed(email["id"])
             continue
         client_name = client["name"] if client else (parseaddr(sender)[0] or parseaddr(sender)[1] or sender)

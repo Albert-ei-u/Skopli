@@ -53,7 +53,7 @@ def match_client(clients: List[Dict[str, Any]], sender: str, fallback_name: str 
         contacts = [e.strip().lower() for e in (c.get("contact_emails") or "").split(",") if e.strip()]
         if domain and any(e == domain or e.endswith("@" + domain) for e in contacts):
             return c
-    name = (fallback_name or parseaddr(sender or "")[0] or "").strip().lower()
+    name = (parseaddr(fallback_name or "")[0] or fallback_name or parseaddr(sender or "")[0] or "").strip().lower()
     for c in clients:
         if name and c["name"].strip().lower() == name:
             return c

@@ -95,6 +95,43 @@ function Tag({ verdict, ask }) {
   return <span className={`tag ${verdict}`}>{VERDICT[verdict]?.tag || titleCase(verdict)}</span>
 }
 
+/* ─── Pagination ─── */
+
+const PAGE_SIZE = 10
+
+// Pages through `items`; jumps back to page 1 whenever `resetKey` changes (filter, search…).
+function usePaged(items, resetKey, pageSize = PAGE_SIZE) {
+  const [page, setPage] = useState(1)
+  useEffect(() => { setPage(1) }, [resetKey])
+  const pages = Math.max(1, Math.ceil(items.length / pageSize))
+  const current = Math.min(page, pages)
+  return { page: current, pages, setPage, total: items.length, pageSize, items: items.slice((current - 1) * pageSize, current * pageSize) }
+}
+
+function pageList(page, pages) {
+  if (pages <= 7) return Array.from({ length: pages }, (_, i) => i + 1)
+  const set = new Set([1, pages, page - 1, page, page + 1].filter((p) => p >= 1 && p <= pages))
+  const sorted = [...set].sort((a, b) => a - b)
+  return sorted.flatMap((p, i) => (i && p - sorted[i - 1] > 1 ? ['…', p] : [p]))
+}
+
+function Pagination({ page, pages, setPage, total, pageSize, noun }) {
+  if (total <= pageSize) return null
+  const from = (page - 1) * pageSize + 1, to = Math.min(page * pageSize, total)
+  return (
+    <nav className="pagination" aria-label={`${noun} pages`}>
+      <span className="muted">{from}–{to} of {total} {noun}</span>
+      <div className="pages">
+        <button className="btn sm" onClick={() => setPage(page - 1)} disabled={page === 1} aria-label="Previous page">‹ Prev</button>
+        {pageList(page, pages).map((p, i) => p === '…'
+          ? <span key={`gap${i}`} className="gap">…</span>
+          : <button key={p} className={`btn sm page ${p === page ? 'primary' : 'quiet'}`} aria-current={p === page ? 'page' : undefined} onClick={() => setPage(p)}>{p}</button>)}
+        <button className="btn sm" onClick={() => setPage(page + 1)} disabled={page === pages} aria-label="Next page">Next ›</button>
+      </div>
+    </nav>
+  )
+}
+
 /* ─── Inbox pieces ─── */
 
 function Row({ email, selected, needsDecision, onSelect }) {
@@ -282,6 +319,7 @@ function OverviewPage({ user, requests, lists, summary, clients, emailStatus, es
 }
 
 function InboxPage({ filter, setFilter, lists, visible, loading, selected, setSelectedId, escalationFor, drafts, onResolve, onPrice, showToast, runCycle, running, search }) {
+  const paged = usePaged(visible, `${filter}|${search}`)
   return (
     <>
       <div className="page-title">
@@ -300,7 +338,8 @@ function InboxPage({ filter, setFilter, lists, visible, loading, selected, setSe
             ? [0, 1, 2, 3].map((i) => <div key={i} className="skel"><i style={{ width: '35%' }}/><i style={{ width: '80%' }}/></div>)
             : visible.length === 0
               ? <div className="empty"><div className="empty-icon"><Icon name="inbox"/></div><h3>{lists.all.length ? 'Nothing here' : 'Your inbox is clear'}</h3><p>{search ? `No emails match “${search}”.` : lists.all.length ? 'No emails in this view.' : 'Check your inbox to read new client email.'}</p>{!lists.all.length && <div className="actions"><button className="btn primary" onClick={runCycle} disabled={running}><Icon name="play"/>Check inbox</button></div>}</div>
-              : visible.map((email) => <Row key={email.request_id} email={email} selected={selected?.request_id === email.request_id} needsDecision={!!escalationFor(email.request_id)} onSelect={setSelectedId}/>)}
+              : paged.items.map((email) => <Row key={email.request_id} email={email} selected={selected?.request_id === email.request_id} needsDecision={!!escalationFor(email.request_id)} onSelect={setSelectedId}/>)}
+          <Pagination {...paged} noun="emails"/>
         </section>
         <CaseFile
           key={selected?.request_id}
@@ -360,6 +399,7 @@ function ClientEditor({ client, onSave, onCancel, onDelete }) {
 
 function ClientsPage({ clients, summary, reload, showToast }) {
   const [editing, setEditing] = useState(null)
+  const paged = usePaged(clients, clients.length)
   const stats = Object.fromEntries((summary?.clients || []).map((c) => [c.client_id, c]))
 
   const save = async (form) => {
@@ -399,7 +439,7 @@ function ClientsPage({ clients, summary, reload, showToast }) {
           <table className="table">
             <thead><tr><th className="label">Client</th><th className="label">Included</th><th className="label">Not included</th><th className="label">Revisions</th><th className="label">Extras caught</th></tr></thead>
             <tbody>
-              {clients.map((c) => {
+              {paged.items.map((c) => {
                 const s = stats[c.client_id] || {}
                 const included = lines(c.deliverables), excluded = lines(c.exclusions)
                 const total = c.revisions_included || 0, used = c.revisions_used || 0
@@ -415,6 +455,7 @@ function ClientsPage({ clients, summary, reload, showToast }) {
               })}
             </tbody>
           </table>
+          <Pagination {...paged} noun="clients"/>
         </section>
       )}
     </>

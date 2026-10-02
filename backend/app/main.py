@@ -99,6 +99,11 @@ def get_me(user: Dict[str, Any] = Depends(get_current_user)):
 
 _cycle_locks: Dict[str, threading.Lock] = {}
 
+@app.get("/cycles/status")
+def cycle_status(user: Dict[str, Any] = Depends(get_current_user)):
+    lock = _cycle_locks.get(user["user_id"])
+    return {"running": bool(lock and lock.locked())}
+
 @app.post("/cycles/run")
 def run_cycle(user: Dict[str, Any] = Depends(get_current_user)):
     # State is saved by rewriting the user's rows, so two overlapping cycles would overwrite each other.
