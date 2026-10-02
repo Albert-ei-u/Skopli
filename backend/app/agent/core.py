@@ -3,6 +3,10 @@ import re
 import json
 import uuid
 import random
+import time
+import threading
+import contextvars
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from email.utils import parseaddr, parsedate_to_datetime
 from typing import Dict, Any, Optional
@@ -27,7 +31,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 LLM_TIMEOUT_SECONDS = float(os.environ.get("LLM_TIMEOUT_SECONDS", "45"))
 MAX_KEYS_PER_PROVIDER = 3
-NETWORK_ERRORS = ("exceeded your current quota", "resource_exhausted", "getaddrinfo", "connection error", "connection attempts failed", "connecterror", "timed out", "timeout")
+QUOTA_ERRORS = ("exceeded your current quota", "resource_exhausted")
+NETWORK_ERRORS = ("503 unavailable", "overloaded", "high demand", "exceeded your current quota", "resource_exhausted", "getaddrinfo", "connection error", "connection attempts failed", "connecterror", "timed out", "timeout")
 
 # One definition of every tool, shared by the Groq and Gemini paths.
 TOOL_SPECS = {
@@ -86,6 +91,18 @@ class EmailContext:
         return display.split()[0] if display and "@" not in display else ""
 
 
+MAX_PARALLEL_EMAILS = int(os.environ.get("MAX_PARALLEL_EMAILS", "4"))
+QUOTA_COOLDOWN_SECONDS = 60 * 60
+NETWORK_COOLDOWN_SECONDS = 5 * 60
+
+# Providers that recently failed for quota/network reasons, with the time they may be tried again.
+# Shared across checks so a provider that is out of quota isn't retried on every email.
+_provider_cooldown: Dict[str, float] = {}
+
+# The agent's tools read and rewrite the user's whole state, so writes from parallel emails must not overlap.
+_state_write_lock = threading.Lock()
+
+
 class MultiProviderAgent:
     def __init__(self):
         self.groq_keys = [k.strip() for k in os.environ.get("GROQ_API_KEYS", "").split(",") if k.strip() and "xxx" not in k]
@@ -107,7 +124,7 @@ class MultiProviderAgent:
             f"Date: {ctx.email.get('date')}\nBody:\n{ctx.email.get('body', '')}"
         )
         for provider, keys, call in (("Gemini", self.gemini_keys, self._call_gemini), ("Groq", self.groq_keys if Groq else [], self._call_groq)):
-            if provider in self.unreachable:
+            if provider in self.unreachable or _provider_cooldown.get(provider, 0) > time.time():
                 continue
             random.shuffle(keys)
             for key in keys[:MAX_KEYS_PER_PROVIDER]:
@@ -119,7 +136,9 @@ class MultiProviderAgent:
                     message = str(e)
                     print(f"[Fallback Log] {provider} key {key[:5]}... failed: {message[:80]}")
                     if any(m in message.lower() for m in NETWORK_ERRORS):
-                        # Network or quota failures won't be fixed by another key; skip this provider for the rest of the cycle.
+                        # Network or quota failures won't be fixed by another key; rest this provider for a while.
+                        quota = any(m in message.lower() for m in QUOTA_ERRORS)
+                        _provider_cooldown[provider] = time.time() + (QUOTA_COOLDOWN_SECONDS if quota else NETWORK_COOLDOWN_SECONDS)
                         self.unreachable.add(provider)
                         break
         print("[Fallback Log] No LLM available. Using rule-based scope routing.")
@@ -181,6 +200,10 @@ class MultiProviderAgent:
         return results[0] if results else None
 
     def _execute_tool(self, name: str, kwargs: Dict, ctx: EmailContext) -> str:
+        with _state_write_lock:
+            return self._run_tool(name, kwargs, ctx)
+
+    def _run_tool(self, name: str, kwargs: Dict, ctx: EmailContext) -> str:
         rid, cname = ctx.request_id, ctx.client_name
         if name == "draft_reply":
             verdict = kwargs.get("scope_verdict")
@@ -313,6 +336,7 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
         emails = fetch_unprocessed_emails()
 
     actions_taken = []
+    jobs = []  # (email, client, client_name, req_type, check, request_id)
     for email in emails:
         sender = email.get("client", "Unknown")
         client = scope.match_client(clients, sender, sender)
@@ -326,27 +350,53 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
             continue
         client_name = client["name"] if client else (parseaddr(sender)[0] or parseaddr(sender)[1] or sender)
         req_type = categorize_request_type(email)
-        check = scope.rule_check(client, email["subject"], email.get("body", ""))
 
-        state = load_state()
         req = RequestItem(request_id=str(uuid.uuid4()), client_name=client_name, source_email_id=email["id"], summary=email["subject"], type=req_type).model_dump()
         req.update({"sender": sender, "body": email.get("body", ""), "client_id": client["client_id"] if client else None, "created_at": datetime.utcnow().isoformat()})
-        state["requests"].append(req)
+        jobs.append((email, client, client_name, req_type, req))
+
+    if jobs:
+        state = load_state()
+        state["requests"].extend(job[4] for job in jobs)
         save_state(state)
 
-        ctx = EmailContext(email, req["request_id"], client_name, client, check)
-        action = agent.process_email(ctx, req_type)
+    def handle(email, client, client_name, req_type, req):
+        # Re-check against the latest client record: an earlier email in this check may have used a revision.
+        check = scope.rule_check(client, email["subject"], email.get("body", ""))
+        action = agent.process_email(EmailContext(email, req["request_id"], client_name, client, check), req_type)
+        with _state_write_lock:
+            final = next((r for r in load_state()["requests"] if r["request_id"] == req["request_id"]), {})
+            if client and check["is_revision"] and final.get("scope_verdict") == scope.IN_SCOPE:
+                increment_revisions_used(user_id, client["client_id"])
+                client["revisions_used"] = int(client.get("revisions_used") or 0) + 1
+            if live_mode:
+                mark_seen(user_id, email["id"], "processed")
+            else:
+                mark_as_processed(email["id"])
+        return {"email_id": email["id"], "subject": email["subject"], "client": client_name, "scope_verdict": final.get("scope_verdict"), "action": action}
 
-        final = next((r for r in load_state()["requests"] if r["request_id"] == req["request_id"]), {})
-        if client and check["is_revision"] and final.get("scope_verdict") == scope.IN_SCOPE:
-            increment_revisions_used(user_id, client["client_id"])
-            client["revisions_used"] = int(client.get("revisions_used") or 0) + 1
+    # One worker per client (a client's emails stay in order, so revision counts are right); clients run in parallel.
+    by_client: Dict[str, list] = {}
+    for job in jobs:
+        by_client.setdefault(job[1]["client_id"], []).append(job)
 
-        actions_taken.append({"email_id": email["id"], "subject": email["subject"], "client": client_name, "scope_verdict": final.get("scope_verdict"), "action": action})
-        if live_mode:
-            mark_seen(user_id, email["id"], "processed")
-        else:
-            mark_as_processed(email["id"])
+    def handle_client(client_jobs):
+        return [handle(*job) for job in client_jobs]
+
+    pending_drafts = []
+    drafts_token = tools.pending_drafts.set(pending_drafts)
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, min(MAX_PARALLEL_EMAILS, len(by_client) or 1))) as pool:
+            # Threads don't inherit context variables (the current user), so each task runs in a copy of ours.
+            futures = [pool.submit(contextvars.copy_context().run, handle_client, client_jobs) for client_jobs in by_client.values()]
+            for future in futures:
+                actions_taken.extend(future.result())
+    finally:
+        tools.pending_drafts.reset(drafts_token)
+
+    if pending_drafts and live_mode:
+        from app.live_clients.email_client import save_draft_replies
+        save_draft_replies(pending_drafts)
 
     if stats is not None:
         stats.update(skipped)

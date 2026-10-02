@@ -150,6 +150,33 @@ def test_email_connection(user: str, pwd: str, imap_url: str = "imap.gmail.com")
         print(f"[Email Test] Connection failed: {e}")
         return False
 
+def _draft_message(user: str, original_sender: str, subject: str, reply_body: str) -> bytes:
+    msg = EmailMessage()
+    msg['Subject'] = subject if subject.lower().startswith("re:") else f"Re: {subject}"
+    msg['From'] = user
+    msg['To'] = original_sender
+    msg['Date'] = formatdate(localtime=True)
+    msg.set_content(reply_body)
+    return str(msg).encode('utf-8')
+
+def save_draft_replies(drafts: List[tuple]) -> int:
+    """Save several (recipient, subject, body) drafts to the Drafts folder over a single connection."""
+    user, pwd, imap_url = get_credentials()
+    if not drafts or not user or not pwd:
+        return 0
+    saved = 0
+    try:
+        mail = imaplib.IMAP4_SSL(imap_url)
+        mail.login(user, pwd)
+        drafts_folder = '[Gmail]/Drafts' if 'gmail' in imap_url.lower() else 'Drafts'
+        for recipient, subject, body in drafts:
+            mail.append(drafts_folder, '', imaplib.Time2Internaldate(time.time()), _draft_message(user, recipient, subject, body))
+            saved += 1
+        mail.logout()
+    except Exception as e:
+        print(f"[Live Email Error] Saved {saved} of {len(drafts)} drafts: {e}")
+    return saved
+
 def save_draft_reply(original_sender: str, subject: str, reply_body: str, user: Optional[str] = None, pwd: Optional[str] = None, imap_url: str = "imap.gmail.com") -> bool:
     if not user or not pwd:
         user, pwd, imap_url = get_credentials()

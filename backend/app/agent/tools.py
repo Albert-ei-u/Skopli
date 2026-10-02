@@ -1,9 +1,13 @@
 from typing import Dict, Any, Tuple
+from contextvars import ContextVar
 import uuid
 from datetime import datetime
 from app.state import load_state, save_state
 from app.schemas import DeliverableLogEntry, RequestStatus
 from app.mock_data.calendar_client import check_conflict
+
+# During a check, Gmail drafts are collected here and saved together over one connection.
+pending_drafts: ContextVar = ContextVar("pending_drafts", default=None)
 
 def draft_reply(request_id: str, client_name: str, reply_body: str) -> str:
     """Drafts a reply to an email."""
@@ -29,8 +33,12 @@ def draft_reply(request_id: str, client_name: str, reply_body: str) -> str:
     # Live Email Integration
     import os
     if os.environ.get("EMAIL_ADDRESS") and os.environ.get("EMAIL_APP_PASSWORD"):
-        from app.live_clients.email_client import save_draft_reply
-        save_draft_reply(recipient, subject, reply_body)
+        queue = pending_drafts.get()
+        if queue is not None:
+            queue.append((recipient, subject, reply_body))
+        else:
+            from app.live_clients.email_client import save_draft_reply
+            save_draft_reply(recipient, subject, reply_body)
         
     return f"Reply drafted successfully for request {request_id}."
 

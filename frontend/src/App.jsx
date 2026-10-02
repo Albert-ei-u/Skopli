@@ -10,7 +10,9 @@ const request = (method) => (path, body) => fetch(`${API}${path}`, {
 }).then(async (r) => {
   if (!r.ok) {
     const detail = (await r.json().catch(() => ({}))).detail
-    throw new Error(Array.isArray(detail) ? detail.map((d) => d.msg).join(' ') : detail || r.statusText)
+    const error = new Error(Array.isArray(detail) ? detail.map((d) => d.msg).join(' ') : detail || r.statusText)
+    error.status = r.status
+    throw error
   }
   return r.json()
 })
@@ -650,7 +652,20 @@ export default function App() {
       const skippedNote = skipped ? ` Skipped ${skipped} from non-clients.` : ''
       showToast(n ? `Checked ${plural(n, 'client email')}${extras ? ` · caught ${plural(extras, 'billable extra')}` : ''}.${skippedNote}` : `No new client email.${skippedNote}`)
       await refreshData()
-    } catch (e) { showToast(e.message || 'Could not check the inbox.', 'error') } finally { setRunning(false) }
+    } catch (e) {
+      if (e.status === 409) {
+        // A check is already running (another tab, or an earlier click). Wait for it, then show its results.
+        showToast('Still checking your inbox. Results will appear when it finishes.')
+        for (let i = 0; i < 120; i++) {
+          await new Promise((done) => setTimeout(done, 3000))
+          const status = await api.get('/cycles/status').catch(() => ({ running: false }))
+          if (!status.running) break
+        }
+        await refreshData()
+      } else {
+        showToast(e.message || 'Could not check the inbox.', 'error')
+      }
+    } finally { setRunning(false) }
   }
   const resolve = async (id, body) => {
     try { await api.post(`/escalations/${id}/resolve`, body); showToast(body.decision === 'billable' ? 'Recorded as a billable extra.' : 'Decision recorded.'); await refreshData() }
