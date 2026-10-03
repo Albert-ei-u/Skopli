@@ -209,9 +209,9 @@ def _draft_message(user: str, original_sender: str, subject: str, reply_body: st
     msg.set_content(reply_body)
     return str(msg).encode('utf-8')
 
-def mark_emails_read(uids: List[int]) -> int:
+def mark_emails_read(uids: List[int], mailbox: Dict) -> int:
     """Mark the given inbox messages as read in the user's mailbox."""
-    user, pwd, imap_url = get_credentials()
+    user, pwd, imap_url = mailbox["address"], mailbox["password"], mailbox["server"]
     uids = [int(u) for u in uids if u]
     if not uids or not user or not pwd:
         return 0
@@ -226,9 +226,9 @@ def mark_emails_read(uids: List[int]) -> int:
         print(f"[Live Email Error] Could not mark {len(uids)} emails as read: {e}")
         return 0
 
-def save_draft_replies(drafts: List[tuple]) -> int:
+def save_draft_replies(drafts: List[tuple], mailbox: Dict) -> int:
     """Save several (recipient, subject, body) drafts to the Drafts folder over a single connection."""
-    user, pwd, imap_url = get_credentials()
+    user, pwd, imap_url = mailbox["address"], mailbox["password"], mailbox["server"]
     if not drafts or not user or not pwd:
         return 0
     saved = 0

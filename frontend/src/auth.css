@@ -79,3 +79,51 @@
   .a-card { padding: 40px 0; }
   .a-card h1 { font-size: 36px; }
 }
+
+/* ─── Forgot / reset password ─── */
+.a-label-row { display: flex; justify-content: space-between; align-items: baseline; }
+.a-forgot { font-size: 12.5px; font-weight: 600; color: var(--ink-3); text-decoration: none; }
+.a-forgot:hover { color: var(--billable); text-decoration: underline; }
+.a-page-single { grid-template-columns: minmax(0, 1fr); }
+.a-page-single .a-top { justify-content: center; }
+.a-linkbtn { color: var(--ink); font-weight: 600; text-decoration: underline; }
+
+/* ─── Sign-up step 2: connect inbox ─── */
+.a-steps { list-style: none; display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 22px; counter-reset: step; }
+.a-steps li { counter-increment: step; display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink-3); }
+.a-steps li::before { content: counter(step); width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-family: var(--mono); font-size: 11px; background: var(--sunk); color: var(--ink-2); }
+.a-steps li + li::after { order: -1; content: ''; width: 18px; height: 1px; background: var(--rule-2); }
+.a-steps li.done { color: var(--inscope); }
+.a-steps li.done::before { content: '✓'; background: var(--inscope); color: #fff; }
+.a-steps li.active { color: var(--ink); font-weight: 600; }
+.a-steps li.active::before { background: var(--ink); color: var(--bg); }
+.a-howto { padding: 14px 16px; border-radius: 11px; border: 1px solid var(--rule); background: var(--panel-2); font-size: 13.5px; color: var(--ink-2); }
+.a-howto strong { color: var(--ink); }
+.a-howto ol { margin: 8px 0 0 18px; display: grid; gap: 5px; }
+.a-howto a { color: var(--billable); font-weight: 600; }
+.a-more { font-size: 13.5px; color: var(--ink-2); }
+.a-more summary { cursor: pointer; font-weight: 600; margin-bottom: 10px; }
+.a-points-static { animation: none; }
+
+/* ─── Motion ─── */
+@keyframes a-rise { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
+@keyframes a-fade { from { opacity: 0; } to { opacity: 1; } }
+.a-side { animation: a-fade .6s ease both; }
+.a-side-body > *, .a-points { animation: a-rise .7s cubic-bezier(.2,.8,.2,1) both; }
+.a-side-body > :nth-child(1) { animation-delay: .15s; }
+.a-side-body > :nth-child(2) { animation-delay: .35s; }
+.a-points { animation-delay: .5s; }
+.a-stamp { animation: a-rise .4s .8s ease both; }
+.a-card > * { animation: a-rise .55s cubic-bezier(.2,.8,.2,1) both; }
+.a-card > :nth-child(2) { animation-delay: .05s; }
+.a-card > :nth-child(3) { animation-delay: .1s; }
+.a-card > :nth-child(4) { animation-delay: .15s; }
+.a-card > :nth-child(5) { animation-delay: .2s; }
+.a-card > :nth-child(6) { animation-delay: .25s; }
+.a-card > :nth-child(7) { animation-delay: .3s; }
+.a-alert { animation: a-rise .3s ease both; }
+.a-social-btn, .a-submit { transition: border-color .15s, background .15s, transform .15s, box-shadow .15s; }
+.a-social-btn:hover:not(:disabled), .a-submit:hover:not(:disabled) { transform: translateY(-1px); box-shadow: var(--shadow); }
+.a-submit span { display: inline-block; transition: transform .2s ease; }
+.a-submit:hover span { transform: translateX(4px); }
+@media (prefers-reduced-motion: reduce) { .a-page *, .a-page { animation: none !important; transition: none !important; } }

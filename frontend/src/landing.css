@@ -197,6 +197,8 @@ html { scroll-behavior: smooth; }
   .l-menu { display: grid; place-items: center; }
   .l-lead { font-size: 17px; }
   .l-demo-email, .l-demo-verdict { margin: 0; transform: none; }
+  .l-demo-email { animation-name: l-rise; }
+  .l-demo { animation: none; }
   .l-demo-verdict { margin-top: -8px; }
   .l-feature-grid { grid-template-columns: minmax(0, 1fr); }
   .l-scenario, .l-screen { grid-template-columns: minmax(0, 1fr); }
@@ -208,4 +210,67 @@ html { scroll-behavior: smooth; }
   .l-final { padding: 48px 20px; }
   .l-footer nav { margin-left: 0; flex-wrap: wrap; }
 }
-@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+/* ─── Motion ─── */
+@keyframes l-rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+@keyframes l-card-in { from { opacity: 0; transform: translateY(26px) rotate(-1.2deg); } to { opacity: 1; transform: rotate(-1.2deg); } }
+@keyframes l-drop { from { opacity: 0; transform: translateY(-22px) scale(.97); } to { opacity: 1; transform: none; } }
+@keyframes l-mark { from { background-size: 0% 100%; } to { background-size: 100% 100%; } }
+@keyframes l-ticker { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+@keyframes l-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--billable) 45%, transparent); } 50% { box-shadow: 0 0 0 6px transparent; } }
+@keyframes l-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }
+
+/* Hero entrance, in sequence */
+.l-hero-copy > * { animation: l-rise .7s cubic-bezier(.2,.8,.2,1) both; }
+.l-hero-copy > :nth-child(1) { animation-delay: .05s; }
+.l-hero-copy > :nth-child(2) { animation-delay: .15s; }
+.l-hero-copy > :nth-child(3) { animation-delay: .3s; }
+.l-hero-copy > :nth-child(4) { animation-delay: .42s; }
+.l-hero-copy > :nth-child(5) { animation-delay: .5s; }
+.l-pill-dot { animation: l-pulse 2.2s ease-in-out infinite; }
+.l-demo-email { animation: l-card-in .8s .35s cubic-bezier(.2,.8,.2,1) both; }
+.l-demo-verdict { animation: l-drop .7s 1.1s cubic-bezier(.2,.9,.25,1.15) both; }
+.l-demo-email mark { background: linear-gradient(var(--billable-wash), var(--billable-wash)) no-repeat left / 0% 100%; animation: l-mark .5s ease both; }
+.l-demo-email mark:nth-of-type(1) { animation-delay: .9s; }
+.l-demo-email mark:nth-of-type(2) { animation-delay: 1.1s; }
+.l-demo-email mark:nth-of-type(3) { animation-delay: 1.3s; }
+.l-stamp { animation-delay: 1.6s; }
+.l-clauses li { animation: l-rise .45s ease both; }
+.l-clauses li:nth-child(1) { animation-delay: 1.35s; }
+.l-clauses li:nth-child(2) { animation-delay: 1.45s; }
+.l-clauses li:nth-child(3) { animation-delay: 1.55s; }
+.l-price, .l-draft { animation: l-rise .5s 1.75s ease both; }
+.l-demo { animation: l-float 7s 2.6s ease-in-out infinite; }
+
+/* Ticker band */
+.l-strip { padding: 0; }
+.l-ticker { display: flex; width: max-content; animation: l-ticker 38s linear infinite; }
+.l-strip:hover .l-ticker { animation-play-state: paused; }
+.l-ticker p { display: flex; flex: none; padding: 16px 0; overflow: visible; text-overflow: clip; }
+.l-ticker span { padding: 0 22px; white-space: nowrap; }
+.l-ticker span::after { content: '·'; margin-left: 44px; color: var(--billable); font-style: normal; }
+
+/* Reveal on scroll (only hidden once JS has started watching) */
+.l-page.motion .reveal { opacity: 0; transform: translateY(28px); transition: opacity .7s cubic-bezier(.2,.8,.2,1), transform .7s cubic-bezier(.2,.8,.2,1); transition-delay: calc(var(--d, 0) * 80ms); }
+.l-page.motion .reveal.in { opacity: 1; transform: none; }
+.l-page.motion section.reveal .reveal { transition-delay: calc(150ms + var(--d, 0) * 90ms); }
+
+/* Hover */
+.l-steps li, .l-plan, .l-feature { transition: transform .25s ease, box-shadow .25s ease, background .25s ease, opacity .7s, border-color .25s; }
+.l-steps li:hover, .l-plan:hover { transform: translateY(-4px); box-shadow: var(--shadow-lg); }
+.l-plan.featured:hover { transform: translateY(-6px); }
+.l-feature:hover { background: var(--panel-2); }
+.l-feature:hover .l-check { transform: scale(1.25); }
+.l-check { transition: transform .25s ease; }
+.l-btn.money:hover { transform: translateY(-2px); }
+.l-btn span[aria-hidden] { display: inline-block; transition: transform .2s ease; }
+.l-btn:hover span[aria-hidden] { transform: translateX(4px); }
+.l-faq-item p { animation: l-rise .3s ease both; }
+.l-links a { position: relative; }
+.l-links a::after { content: ''; position: absolute; left: 0; right: 0; bottom: -4px; height: 2px; background: var(--billable); transform: scaleX(0); transform-origin: left; transition: transform .25s ease; }
+.l-links a:hover::after { transform: scaleX(1); }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .l-page *, .l-page *::before, .l-page *::after { animation: none !important; transition: none !important; }
+  .l-demo-email mark { background-size: 100% 100%; }
+}

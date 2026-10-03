@@ -3,7 +3,7 @@ from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response, 
 from fastapi.responses import RedirectResponse
 from urllib.parse import quote
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Any, Dict, Optional
 import uuid
 import threading
@@ -14,7 +14,7 @@ from pathlib import Path
 from app.agent.core import process_cycle
 from app.state import load_state, save_state, set_current_user, reset_current_user, current_user_id
 from app.db import init_db
-from app.db import list_clients, get_client, upsert_client, delete_client
+from app.db import list_clients, get_client, upsert_client, delete_client, get_mailbox, save_mailbox, delete_mailbox
 from app.agent import tools
 from app.schemas import (
     RequestItem, EscalationFlag, DraftInvoice, DeliverableLogEntry, ClientIn,
@@ -22,6 +22,7 @@ from app.schemas import (
 )
 from app.auth import signup_user, login_user, get_user_by_token, logout_user
 from app import oauth
+from app import password_reset
 from app.live_clients.email_client import get_credentials, test_email_connection
 
 app = FastAPI(title="Skopli Agent API")
@@ -49,6 +50,7 @@ def get_current_user(authorization: Optional[str] = Header(None), session: Optio
 @app.on_event("startup")
 def on_startup():
     init_db()
+    password_reset.init_reset_table()
 
 app.add_middleware(
     CORSMiddleware,
@@ -87,6 +89,29 @@ def login(req: UserLogin, response: Response):
         return {"user": user}
     except ValueError as e:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+class ForgotPassword(BaseModel):
+    email: str
+
+@app.post("/auth/forgot")
+def forgot_password(req: ForgotPassword):
+    """Email a reset link. The answer is the same whether or not the account exists."""
+    if "@" in req.email:
+        password_reset.request_reset(req.email)
+    return {"status": "sent"}
+
+class ResetPassword(BaseModel):
+    token: str
+    password: str = Field(min_length=12, max_length=128)
+
+@app.post("/auth/reset", response_model=AuthResponse)
+def reset_password(req: ResetPassword, response: Response):
+    try:
+        user, token = password_reset.reset_password(req.token, req.password)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    response.set_cookie("skopli_session", token, max_age=SESSION_MAX_AGE, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/")
+    return {"user": user}
 
 @app.post("/auth/logout")
 def logout(response: Response, authorization: Optional[str] = Header(None), session: Optional[str] = Cookie(None, alias="skopli_session")):
@@ -137,7 +162,9 @@ def oauth_callback(provider: str, code: Optional[str] = None, state: Optional[st
     except Exception as e:
         print(f"[OAuth Error] {provider}: {e}")
         return _login_redirect("Something went wrong signing you in. Please try again.")
-    response = RedirectResponse(f"{oauth.FRONTEND_URL}/app", status_code=303)
+    # First time here (no inbox connected yet): continue sign-up by connecting the inbox.
+    next_page = "/app" if get_mailbox(user["user_id"]) else "/welcome"
+    response = RedirectResponse(f"{oauth.FRONTEND_URL}{next_page}", status_code=303)
     response.set_cookie("skopli_session", token, max_age=SESSION_MAX_AGE, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/")
     response.delete_cookie(OAUTH_STATE_COOKIE, path="/auth/oauth")
     return response
@@ -336,22 +363,49 @@ def health():
 
 @app.get("/email/status")
 def email_status(user: Dict[str, Any] = Depends(get_current_user)):
-    address, password, server = get_credentials()
+    """This user's own mailbox connection. The suggested address is the one they signed in with."""
+    box = get_mailbox(user["user_id"])
     return {
-        "configured": bool(address and password),
-        "address": address,
-        "server": server,
-        "storage": "deployment environment"
+        "configured": bool(box),
+        "address": box["address"] if box else None,
+        "server": box["server"] if box else "imap.gmail.com",
+        "connected_at": box["connected_at"] if box else None,
+        "suggested_address": user.get("email"),
     }
+
+class ConnectMailbox(BaseModel):
+    email_address: Optional[str] = None
+    app_password: str
+    imap_server: Optional[str] = "imap.gmail.com"
+
+@app.post("/email/connect")
+def connect_email(req: ConnectMailbox, user: Dict[str, Any] = Depends(get_current_user)):
+    """Check the mailbox credentials, then store them (password encrypted) for this user only."""
+    address = (req.email_address or user.get("email") or "").strip().lower()
+    password = req.app_password.replace(" ", "").strip()  # Gmail shows app passwords in groups of four
+    server = (req.imap_server or "imap.gmail.com").strip()
+    if not address or "@" not in address:
+        raise HTTPException(status_code=400, detail="Enter the email address of the inbox to connect.")
+    if not password:
+        raise HTTPException(status_code=400, detail="Enter the app password for this inbox.")
+    if not test_email_connection(address, password, server):
+        raise HTTPException(status_code=400, detail="Couldn't sign in to that inbox. Check the address and the app password (not your normal password).")
+    save_mailbox(user["user_id"], address, password, server)
+    return {"configured": True, "address": address, "server": server}
 
 @app.post("/email/verify")
 def verify_email(user: Dict[str, Any] = Depends(get_current_user)):
-    address, password, server = get_credentials()
-    if not address or not password:
-        raise HTTPException(status_code=400, detail="Email credentials are not configured in the deployment environment.")
-    if not test_email_connection(address, password, server):
-        raise HTTPException(status_code=502, detail="The mailbox could not be verified. Check the email address, app password, and IMAP server.")
-    return {"verified": True, "address": address, "server": server}
+    box = get_mailbox(user["user_id"], with_password=True)
+    if not box:
+        raise HTTPException(status_code=400, detail="No inbox connected yet.")
+    if not test_email_connection(box["address"], box["password"], box["server"]):
+        raise HTTPException(status_code=502, detail="Couldn't reach the inbox. The app password may have been revoked; reconnect it.")
+    return {"verified": True, "address": box["address"], "server": box["server"]}
+
+@app.post("/email/disconnect")
+def disconnect_email(user: Dict[str, Any] = Depends(get_current_user)):
+    delete_mailbox(user["user_id"])
+    return {"configured": False}
 
 @app.post("/data/clear")
 def clear_data(user: Dict[str, Any] = Depends(get_current_user)):
@@ -359,6 +413,6 @@ def clear_data(user: Dict[str, Any] = Depends(get_current_user)):
     from app.db import reset_db_to_demo
     from app.mock_data.inbox_client import reset_mock_inbox
     reset_db_to_demo(user["user_id"])
-    if not os.environ.get("EMAIL_ADDRESS"):
+    if os.environ.get("DEMO_INBOX", "false").lower() == "true":
         reset_mock_inbox()
     return {"status": "cleared", "message": "All data cleared. Run a new cycle to process real emails."}

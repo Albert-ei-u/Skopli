@@ -12,6 +12,7 @@ backend/data/*.db
 backend/data/*.db-*
 backend/data/*.json
 backend/data/*.json.migrated
+backend/data/*.key
 backend/logs/
 *.log
 

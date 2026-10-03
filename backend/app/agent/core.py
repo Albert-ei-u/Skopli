@@ -20,7 +20,7 @@ except ImportError:
 from app.agent.system_prompt import SYSTEM_PROMPT
 from app.agent import tools
 from app import scope
-from app.db import list_clients, increment_revisions_used, get_seen_keys, mark_seen, get_mailbox_memory, save_mailbox_memory
+from app.db import list_clients, increment_revisions_used, get_seen_keys, mark_seen, get_mailbox_memory, save_mailbox_memory, get_mailbox
 from app.schemas import RequestItem, RequestType
 from app.state import load_state, save_state, current_user_id
 from app.mock_data.inbox_client import fetch_unprocessed_emails, mark_as_processed
@@ -323,18 +323,27 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
     agent = MultiProviderAgent()
     clients = list_clients(user_id)
 
-    live_user = email_address or os.environ.get("EMAIL_ADDRESS")
-    live_pwd = app_password or os.environ.get("EMAIL_APP_PASSWORD")
-    live_mode = bool(live_user and live_pwd and "your_" not in live_user)
+    # Each user's own connected mailbox. There is no shared fallback: without a mailbox, nothing is read
+    # (except the bundled demo inbox when DEMO_INBOX=true, for local demos and tests).
+    mailbox = get_mailbox(user_id, with_password=True)
+    if email_address and app_password:
+        mailbox = {"address": email_address, "password": app_password, "server": os.environ.get("IMAP_SERVER", "imap.gmail.com")}
+    live_mode = bool(mailbox)
+    demo_inbox = not live_mode and os.environ.get("DEMO_INBOX", "false").lower() == "true"
 
     skipped = {"newsletters": 0, "not_clients": 0}
+    if not live_mode and not demo_inbox:
+        report(stage="reading", message="No inbox connected")
+        if stats is not None:
+            stats.update(skipped, needs_mailbox=True)
+        return []
     report(stage="reading", message="Reading your inbox")
     if live_mode:
-        print(f"[Live Mode] Fetching live unread emails for {live_user}...")
+        print(f"[Live Mode] Fetching unread emails for {mailbox['address']}...")
         from app.live_clients.email_client import fetch_live_unread_emails
         memory = get_mailbox_memory(user_id)
         emails = fetch_live_unread_emails(
-            user=live_user, pwd=live_pwd, imap_url=os.environ.get("IMAP_SERVER", "imap.gmail.com"),
+            user=mailbox["address"], pwd=mailbox["password"], imap_url=mailbox["server"],
             already_seen=get_seen_keys(user_id),
             is_wanted=lambda sender: scope.match_client(clients, sender, sender) is not None,
             stats=skipped, memory=memory, progress=report,
@@ -415,12 +424,12 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
     if pending_drafts and live_mode:
         from app.live_clients.email_client import save_draft_replies
         report(stage="saving", message=f"Saving {len(pending_drafts)} draft repl{'ies' if len(pending_drafts) != 1 else 'y'} to Gmail")
-        save_draft_replies(pending_drafts)
+        save_draft_replies(pending_drafts, mailbox)
 
     if checked_uids and live_mode and MARK_CHECKED_AS_READ:
         from app.live_clients.email_client import mark_emails_read
         report(stage="saving", message=f"Marking {len(checked_uids)} checked email{'s' if len(checked_uids) != 1 else ''} as read")
-        mark_emails_read(checked_uids)
+        mark_emails_read(checked_uids, mailbox)
 
     if stats is not None:
         stats.update(skipped)

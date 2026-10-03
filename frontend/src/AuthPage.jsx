@@ -43,7 +43,7 @@ function PasswordField({ value, onChange, autoComplete, disabled, showHint }) {
   const long = value.length >= MIN_PASSWORD
   return (
     <label className="a-field">
-      <span>Password</span>
+      <span className="a-label-row">Password{!showHint && <a href="/forgot-password" className="a-forgot">Forgot password?</a>}</span>
       <div className="a-password">
         <input
           type={visible ? 'text' : 'password'} value={value} onChange={(e) => onChange(e.target.value)}
@@ -99,7 +99,8 @@ export default function AuthPage({ mode }) {
         throw new Error(message)
       }
       try { localStorage.setItem('skopli_user', JSON.stringify(data.user)) } catch { /* storage unavailable */ }
-      window.location.href = '/app'
+      // New accounts go on to connect their inbox; returning users go straight to the app.
+      window.location.href = isSignup ? '/welcome' : '/app'
     } catch (err) {
       setError(err.message === 'Failed to fetch' ? 'Cannot reach Skopli right now. Check your connection and try again.' : err.message)
     } finally {

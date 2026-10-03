@@ -1,0 +1,125 @@
+"""Forgot password: email a single-use link that expires, then let the user choose a new password.
+
+Only a SHA-256 hash of the reset code is stored, so a leaked database can't be used to reset accounts.
+Using a link signs out every other session of that account.
+
+Emails go out over SMTP (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, MAIL_FROM). A Gmail account
+with an app password works. Without SMTP configured the link is printed to the server log, which is
+enough for local testing.
+"""
+import hashlib
+import os
+import secrets
+import smtplib
+import time
+from datetime import datetime, timedelta
+from email.message import EmailMessage
+from typing import Dict, Optional, Tuple
+
+from app.auth import SUPABASE_ENABLED, _supabase_auth, _hash_pwd, create_token
+from app.db import get_connection, get_user_by_email
+
+RESET_MINUTES = 30
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+_last_sent: Dict[str, float] = {}  # email -> time of last reset email (simple per-address rate limit)
+
+
+def _hash(code: str) -> str:
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def init_reset_table():
+    conn = get_connection()
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS password_resets (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at TIMESTAMP NOT NULL,
+        used INTEGER DEFAULT 0
+    )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def _send_email(to: str, subject: str, body: str) -> bool:
+    host, user, password = os.getenv("SMTP_HOST", ""), os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASSWORD", "")
+    if not (host and user and password):
+        print(f"[Password reset] SMTP not configured. Email to {to}:\n{body}")
+        return False
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, os.getenv("MAIL_FROM", f"Skopli <{user}>"), to
+    msg.set_content(body)
+    try:
+        with smtplib.SMTP(host, int(os.getenv("SMTP_PORT", "587")), timeout=15) as smtp:
+            smtp.starttls()
+            smtp.login(user, password.replace(" ", ""))
+            smtp.send_message(msg)
+        return True
+    except Exception as e:
+        print(f"[Password reset] Could not send email to {to}: {e}")
+        return False
+
+
+def request_reset(email: str) -> None:
+    """Send a reset link if the account exists. Always behaves the same, so it never reveals who has an account."""
+    email = email.strip().lower()
+    now = time.time()
+    if now - _last_sent.get(email, 0) < 60:
+        return
+    _last_sent[email] = now
+
+    if SUPABASE_ENABLED:
+        try:
+            _supabase_auth("POST", "/auth/v1/recover", {"email": email, "redirect_to": f"{FRONTEND_URL}/reset-password"})
+        except Exception as e:
+            print(f"[Password reset] Supabase recover failed: {e}")
+        return
+
+    row = get_user_by_email(email)
+    if not row:
+        return
+    code = secrets.token_urlsafe(32)
+    expires = (datetime.utcnow() + timedelta(minutes=RESET_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_connection()
+    conn.execute("DELETE FROM password_resets WHERE user_id = ?", (row["user_id"],))  # only the newest link works
+    conn.execute("INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (?, ?, ?)", (_hash(code), row["user_id"], expires))
+    conn.commit()
+    conn.close()
+
+    link = f"{FRONTEND_URL}/reset-password?token={code}"
+    _send_email(email, "Reset your Skopli password", (
+        f"Hi {row['name'] or 'there'},\n\n"
+        f"Someone asked to reset the password for your Skopli account. To choose a new password, open this link:\n\n{link}\n\n"
+        f"The link works once and expires in {RESET_MINUTES} minutes.\n"
+        "If you didn't ask for this, ignore this email; your password won't change.\n\n— Skopli"
+    ))
+
+
+def reset_password(code: str, new_password: str) -> Tuple[Dict[str, str], str]:
+    """Set a new password from a valid link, sign out all other sessions, and start a new one."""
+    if SUPABASE_ENABLED:
+        # Supabase's reset email signs the user in; the code is that session's access token.
+        try:
+            from app.auth import _supabase_user
+            payload = _supabase_auth("PUT", "/auth/v1/user", {"password": new_password}, token=code)
+            return _supabase_user(payload), code
+        except Exception:
+            raise ValueError("This reset link is invalid or has expired. Ask for a new one.")
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT r.user_id, u.email, u.name FROM password_resets r JOIN users u ON u.user_id = r.user_id "
+        "WHERE r.token_hash = ? AND r.used = 0 AND r.expires_at > ?",
+        (_hash(code), datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")),
+    ).fetchone()
+    if not row:
+        conn.close()
+        raise ValueError("This reset link is invalid or has expired. Ask for a new one.")
+    salt = secrets.token_hex(16)
+    conn.execute("UPDATE users SET password_hash = ?, salt = ? WHERE user_id = ?", (_hash_pwd(new_password, salt), salt, row["user_id"]))
+    conn.execute("UPDATE password_resets SET used = 1 WHERE user_id = ?", (row["user_id"],))
+    conn.execute("DELETE FROM tokens WHERE user_id = ?", (row["user_id"],))
+    conn.commit()
+    conn.close()
+    user = {"user_id": row["user_id"], "email": row["email"], "name": row["name"]}
+    return user, create_token(user["user_id"])

@@ -151,12 +151,30 @@ const FAQ = [
   { q: 'Who is it for?', a: 'Freelancers and small studios doing fixed-price or retainer work (designers, developers, marketers) where “one small change” adds up.' },
 ]
 
+const PHRASES = ['“Can you just add…”', '“Quick tweak…”', '“I assume that’s included…”', '“One more round…”', '“While you’re at it…”', '“Shouldn’t take long…”', '“Small favour…”']
+
 export default function Landing() {
   const [open, setOpen] = useState(0)
+  const pageRef = useRef(null)
+
+  useEffect(() => {
+    const page = pageRef.current
+    const items = page.querySelectorAll('.reveal')
+    if (!('IntersectionObserver' in window) || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      items.forEach((el) => el.classList.add('in'))
+      return
+    }
+    page.classList.add('motion')
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => { if (entry.isIntersecting) { entry.target.classList.add('in'); observer.unobserve(entry.target) } })
+    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.12 })
+    items.forEach((el) => observer.observe(el))
+    return () => observer.disconnect()
+  }, [])
   const [menu, setMenu] = useState(false)
 
   return (
-    <div className="l-page">
+    <div className="l-page" ref={pageRef}>
       <header className="l-nav">
         <Wordmark/>
         <nav className={`l-links ${menu ? 'open' : ''}`} aria-label="Main">
@@ -192,10 +210,14 @@ export default function Landing() {
         </section>
 
         <section className="l-strip">
-          <p>“Can you just add…” · “Quick tweak…” · “I assume that’s included…” · “One more round…” · “While you’re at it…”</p>
+          <div className="l-ticker" aria-label="Things clients say">
+            {[0, 1].map((copy) => (
+              <p key={copy} aria-hidden={copy === 1}>{PHRASES.map((p) => <span key={p}>{p}</span>)}</p>
+            ))}
+          </div>
         </section>
 
-        <section className="l-problem">
+        <section className="l-problem reveal">
           <div className="l-problem-head">
             <span className="l-label">The problem</span>
             <h2>Scope creep doesn’t arrive as a contract change. <i>It arrives as an email.</i></h2>
@@ -207,17 +229,17 @@ export default function Landing() {
           </div>
         </section>
 
-        <section className="l-how" id="how">
+        <section className="l-how reveal" id="how">
           <span className="l-label">How it works</span>
           <h2>Set up in five minutes. Protected on every email.</h2>
           <ol className="l-steps">
-            {STEPS.map((s) => (
-              <li key={s.n}><span className="l-step-n">{s.n}</span><h3>{s.title}</h3><p>{s.text}</p></li>
+            {STEPS.map((s, i) => (
+              <li key={s.n} className="reveal" style={{ '--d': i }}><span className="l-step-n">{s.n}</span><h3>{s.title}</h3><p>{s.text}</p></li>
             ))}
           </ol>
         </section>
 
-        <section className="l-scenarios" id="examples">
+        <section className="l-scenarios reveal" id="examples">
           <div className="l-scenarios-head">
             <span className="l-label">Inside the app</span>
             <h2>See Skopli at work.</h2>
@@ -234,23 +256,23 @@ export default function Landing() {
           </section>
         )}
 
-        <section className="l-features" id="features">
+        <section className="l-features reveal" id="features">
           <span className="l-label">What you get</span>
           <h2>Everything between “quick question” and “that’ll be $1,560”.</h2>
           <div className="l-feature-grid">
-            {FEATURES.map((f) => (
-              <div key={f.title} className="l-feature"><Check/><h3>{f.title}</h3><p>{f.text}</p></div>
+            {FEATURES.map((f, i) => (
+              <div key={f.title} className="l-feature reveal" style={{ '--d': i }}><Check/><h3>{f.title}</h3><p>{f.text}</p></div>
             ))}
           </div>
         </section>
 
-        <section className="l-pricing" id="pricing">
+        <section className="l-pricing reveal" id="pricing">
           <span className="l-label">Pricing</span>
           <h2>Pays for itself with one caught request.</h2>
           <p className="l-pricing-note"><b>{CURRENT_PLAN.name}:</b> {CURRENT_PLAN.note} These are the plans after the beta.</p>
           <div className="l-plans">
-            {PLANS.map((p) => (
-              <div key={p.id} className={`l-plan ${p.featured ? 'featured' : ''}`}>
+            {PLANS.map((p, i) => (
+              <div key={p.id} className={`l-plan reveal ${p.featured ? 'featured' : ''}`} style={{ '--d': i }}>
                 {p.featured && <span className="l-ribbon">Most popular</span>}
                 <h3>{p.name}</h3>
                 <div className="l-plan-price"><strong>${p.price}</strong><span>/ month</span></div>
@@ -262,7 +284,7 @@ export default function Landing() {
           </div>
         </section>
 
-        <section className="l-faq" id="faq">
+        <section className="l-faq reveal" id="faq">
           <div>
             <span className="l-label">FAQ</span>
             <h2>Questions, answered.</h2>
@@ -277,7 +299,7 @@ export default function Landing() {
           </div>
         </section>
 
-        <section className="l-final">
+        <section className="l-final reveal">
           <h2>Your next client email might be worth <em>$1,560.</em></h2>
           <p>Add your first client and let Skopli check the next request.</p>
           <a href={SIGNUP_URL} className="l-btn money lg">Start free <span aria-hidden="true">→</span></a>

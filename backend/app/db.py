@@ -207,6 +207,17 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     """)
+    # 11. mailboxes: each user's own connected inbox (app password encrypted)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS mailboxes (
+        owner_user_id TEXT PRIMARY KEY,
+        email_address TEXT NOT NULL,
+        imap_server TEXT NOT NULL DEFAULT 'imap.gmail.com',
+        secret TEXT NOT NULL,
+        connected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
     # 10. mailbox_memory: where reading stopped, so each check only reads new mail
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS mailbox_memory (
@@ -245,7 +256,7 @@ def init_db():
         cursor.execute("DELETE FROM users WHERE user_id = 'demo-user-001'")
         conn.commit()
     # Email credentials are supplied through the deployment secret store, never persisted.
-    cursor.execute("UPDATE users SET email_app_password = NULL")
+    cursor.execute("UPDATE users SET email_app_password = NULL")  # legacy column, no longer used
     conn.commit()
     conn.close()
 
@@ -497,5 +508,34 @@ def save_mailbox_memory(user_id: str, memory: Dict[str, Any]):
     conn = get_connection()
     conn.execute("DELETE FROM mailbox_memory WHERE owner_user_id = ?", (user_id,))
     conn.execute("INSERT INTO mailbox_memory (owner_user_id, memory) VALUES (?, ?)", (user_id, json.dumps(memory)))
+    conn.commit()
+    conn.close()
+
+# --- Per-user mailbox connection ---
+def save_mailbox(user_id: str, email_address: str, app_password: str, imap_server: str = "imap.gmail.com"):
+    from app.secrets_box import encrypt
+    conn = get_connection()
+    conn.execute("DELETE FROM mailboxes WHERE owner_user_id = ?", (user_id,))
+    conn.execute("INSERT INTO mailboxes (owner_user_id, email_address, imap_server, secret) VALUES (?, ?, ?, ?)",
+                 (user_id, email_address.strip().lower(), imap_server.strip() or "imap.gmail.com", encrypt(app_password)))
+    conn.commit()
+    conn.close()
+
+def get_mailbox(user_id: str, with_password: bool = False) -> Optional[Dict[str, Any]]:
+    conn = get_connection()
+    row = conn.execute("SELECT email_address, imap_server, secret, connected_at FROM mailboxes WHERE owner_user_id = ?", (user_id,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+    box = {"address": row["email_address"], "server": row["imap_server"], "connected_at": str(row["connected_at"])}
+    if with_password:
+        from app.secrets_box import decrypt
+        box["password"] = decrypt(row["secret"])
+    return box
+
+def delete_mailbox(user_id: str):
+    conn = get_connection()
+    conn.execute("DELETE FROM mailboxes WHERE owner_user_id = ?", (user_id,))
+    conn.execute("DELETE FROM mailbox_memory WHERE owner_user_id = ?", (user_id,))
     conn.commit()
     conn.close()
