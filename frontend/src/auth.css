@@ -88,6 +88,26 @@
 .a-page-single .a-top { justify-content: center; }
 .a-linkbtn { color: var(--ink); font-weight: 600; text-decoration: underline; }
 
+/* ─── Password requirements ─── */
+.a-pwcheck { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; align-items: center; margin-top: 4px; padding: 12px 14px; border: 1px solid var(--rule); border-radius: 10px; background: var(--panel-2); }
+.a-meter { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.a-meter i { height: 5px; border-radius: 3px; background: var(--rule-2); transition: background .25s; }
+.a-meter.level-1 i:nth-child(-n+1) { background: var(--billable); }
+.a-meter.level-2 i:nth-child(-n+2) { background: var(--unclear); }
+.a-meter.level-3 i:nth-child(-n+3) { background: var(--inscope); }
+.a-meter.level-4 i { background: var(--inscope); }
+.a-meter-label { font-size: 12px; font-weight: 600; color: var(--ink-3); min-width: 72px; text-align: right; }
+.a-meter-label.level-1 { color: var(--billable); }
+.a-meter-label.level-2 { color: var(--unclear); }
+.a-meter-label.level-3, .a-meter-label.level-4 { color: var(--inscope); }
+.a-pwcheck ul { grid-column: 1 / -1; list-style: none; display: grid; gap: 4px; font-size: 12.5px; color: var(--ink-3); font-weight: 400; }
+.a-pwcheck li { display: flex; gap: 8px; transition: color .2s; }
+.a-pwcheck li span { width: 12px; text-align: center; }
+.a-pwcheck li.ok { color: var(--inscope); }
+.a-pwcheck li.no { color: var(--ink-2); }
+.a-pwcheck li.no span { color: var(--billable); }
+.a-pwtip { grid-column: 1 / -1; font-size: 12px; color: var(--ink-3); font-weight: 400; }
+
 /* ─── Sign-up step 2: connect inbox ─── */
 .a-steps { list-style: none; display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 22px; counter-reset: step; }
 .a-steps li { counter-increment: step; display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--ink-3); }

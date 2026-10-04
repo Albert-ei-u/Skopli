@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import './auth.css'
+import PasswordChecklist, { MIN_PASSWORD, passwordIsValid } from './PasswordChecklist'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
-const MIN_PASSWORD = 12
 
 function Brand() {
   return (
@@ -89,12 +89,11 @@ function ResetForm({ token }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [done, setDone] = useState(false)
-  const long = password.length >= MIN_PASSWORD
 
   const submit = async (e) => {
     e.preventDefault()
     setError('')
-    if (!long) { setError(`Your password must be at least ${MIN_PASSWORD} characters.`); return }
+    if (!passwordIsValid(password)) { setError('Your new password doesn’t meet the requirements yet. See the checklist.'); return }
     if (password !== confirm) { setError('The two passwords don’t match.'); return }
     setBusy(true)
     try {
@@ -128,7 +127,7 @@ function ResetForm({ token }) {
               <input type={visible ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="new-password" autoFocus disabled={busy} placeholder={`At least ${MIN_PASSWORD} characters`}/>
               <button type="button" onClick={() => setVisible((v) => !v)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? 'Hide' : 'Show'}</button>
             </div>
-            <span className={`a-hint ${password ? (long ? 'ok' : 'short') : ''}`}>{long ? '✓ Long enough' : password ? `${MIN_PASSWORD - password.length} more characters` : 'A short sentence works well.'}</span>
+            <PasswordChecklist password={password} extra={[{ id: 'new', label: 'Different from your current password', ok: null }]}/>
           </label>
           <label className="a-field">
             <span>Type it again</span>

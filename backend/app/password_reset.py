@@ -21,6 +21,11 @@ from typing import Dict, Optional, Tuple
 
 from app.auth import SUPABASE_ENABLED, _supabase_auth, _hash_pwd, create_token
 from app.db import get_connection, get_user_by_email
+from app import password_rules
+
+
+class PasswordRuleError(ValueError):
+    """The new password doesn't meet the requirements (the reset link stays valid)."""
 
 RESET_MINUTES = 30
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
@@ -146,13 +151,20 @@ def reset_password(code: str, new_password: str) -> Tuple[Dict[str, str], str]:
             raise ValueError("This reset link is invalid or has expired. Ask for a new one.")
     conn = get_connection()
     row = conn.execute(
-        "SELECT r.user_id, u.email, u.name FROM password_resets r JOIN users u ON u.user_id = r.user_id "
+        "SELECT r.user_id, u.email, u.name, u.password_hash, u.salt FROM password_resets r JOIN users u ON u.user_id = r.user_id "
         "WHERE r.token_hash = ? AND r.used = 0 AND r.expires_at > ?",
         (_hash(code), datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")),
     ).fetchone()
     if not row:
         conn.close()
         raise ValueError("This reset link is invalid or has expired. Ask for a new one.")
+    # Requirement problems keep the link usable, so the user can just try another password.
+    issue = password_rules.problem(new_password, row["email"], row["name"])
+    if not issue and secrets.compare_digest(_hash_pwd(new_password, row["salt"]), row["password_hash"]):
+        issue = "Choose a password you haven't used for this account."
+    if issue:
+        conn.close()
+        raise PasswordRuleError(issue)
     salt = secrets.token_hex(16)
     conn.execute("UPDATE users SET password_hash = ?, salt = ? WHERE user_id = ?", (_hash_pwd(new_password, salt), salt, row["user_id"]))
     conn.execute("UPDATE password_resets SET used = 1 WHERE user_id = ?", (row["user_id"],))

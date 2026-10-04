@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import './auth.css'
+import PasswordChecklist, { MIN_PASSWORD, passwordIsValid } from './PasswordChecklist'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
-const MIN_PASSWORD = 12
 
 const errorText = (detail) => Array.isArray(detail)
   ? detail.map((issue) => issue.msg).join(' ')
@@ -38,9 +38,8 @@ function SocialButtons({ providers, disabled }) {
   )
 }
 
-function PasswordField({ value, onChange, autoComplete, disabled, showHint }) {
+function PasswordField({ value, onChange, autoComplete, disabled, showHint, email, name }) {
   const [visible, setVisible] = useState(false)
-  const long = value.length >= MIN_PASSWORD
   return (
     <label className="a-field">
       <span className="a-label-row">Password{!showHint && <a href="/forgot-password" className="a-forgot">Forgot password?</a>}</span>
@@ -52,11 +51,7 @@ function PasswordField({ value, onChange, autoComplete, disabled, showHint }) {
         />
         <button type="button" onClick={() => setVisible((v) => !v)} aria-label={visible ? 'Hide password' : 'Show password'}>{visible ? 'Hide' : 'Show'}</button>
       </div>
-      {showHint && (
-        <span className={`a-hint ${value ? (long ? 'ok' : 'short') : ''}`}>
-          {long ? '✓ Long enough' : value ? `${MIN_PASSWORD - value.length} more characters` : `Use at least ${MIN_PASSWORD} characters. A short sentence works well.`}
-        </span>
-      )}
+      {showHint && <PasswordChecklist password={value} email={email} name={name}/>}
     </label>
   )
 }
@@ -83,7 +78,7 @@ export default function AuthPage({ mode }) {
   const submit = async (e) => {
     e.preventDefault()
     setError(''); setNotice('')
-    if (isSignup && password.length < MIN_PASSWORD) { setError(`Your password must be at least ${MIN_PASSWORD} characters.`); return }
+    if (isSignup && !passwordIsValid(password, { email, name })) { setError('Your password doesn’t meet the requirements yet. See the checklist under the password.'); return }
     setLoading(true)
     try {
       const res = await fetch(`${API}/auth/${isSignup ? 'signup' : 'login'}`, {
@@ -154,7 +149,7 @@ export default function AuthPage({ mode }) {
               <span>Work email</span>
               <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" required disabled={loading} placeholder="you@studio.com"/>
             </label>
-            <PasswordField value={password} onChange={setPassword} autoComplete={isSignup ? 'new-password' : 'current-password'} disabled={loading} showHint={isSignup}/>
+            <PasswordField value={password} onChange={setPassword} autoComplete={isSignup ? 'new-password' : 'current-password'} disabled={loading} showHint={isSignup} email={email} name={name}/>
 
             <button type="submit" className="a-submit" disabled={loading}>
               {loading ? (isSignup ? 'Creating your account…' : 'Signing in…') : (isSignup ? 'Create account' : 'Sign in')}

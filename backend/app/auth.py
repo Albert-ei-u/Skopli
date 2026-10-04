@@ -83,6 +83,10 @@ def get_user_by_token(token: str) -> Optional[Dict[str, Any]]:
 def signup_user(email: str, password: str, name: str) -> Tuple[Dict[str, Any], str]:
     email_clean = email.strip().lower()
     name_clean = name.strip()
+    from app.password_rules import problem
+    issue = problem(password, email_clean, name_clean)
+    if issue:
+        raise ValueError(issue)
 
     if SUPABASE_ENABLED:
         payload = _supabase_auth("POST", "/auth/v1/signup", {"email": email_clean, "password": password, "data": {"name": name_clean}})
