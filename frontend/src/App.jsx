@@ -502,11 +502,41 @@ function ClientsPage({ clients, summary, reload, showToast }) {
   )
 }
 
-function BillingPage({ summary }) {
+const planName = (id) => PLANS.find((p) => p.id === id)?.name || 'Free'
+const longDate = (iso) => iso ? new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' }) : ''
+
+function BillingPage({ summary, billing, showToast }) {
+  const [busy, setBusy] = useState('')
   const recovered = summary?.extras_amount || 0
+  const current = billing?.plan
+
+  const goTo = async (path, body, label) => {
+    setBusy(label)
+    try {
+      const { url } = await api.post(path, body)
+      window.location.assign(url)
+    } catch (e) { showToast(e.message, 'error'); setBusy('') }
+  }
+
+  const statusLine = !billing ? 'Loading your plan…'
+    : current
+      ? billing.cancel_at_period_end
+        ? `${planName(current)} plan · cancelled, ends ${longDate(billing.current_period_end)}`
+        : billing.status === 'past_due'
+          ? `${planName(current)} plan · payment failed, please update your card`
+          : `${planName(current)} plan · renews ${longDate(billing.current_period_end)}`
+      : `${CURRENT_PLAN.name}. ${CURRENT_PLAN.note}`
+
   return (
     <>
-      <div className="page-title"><div><h1>Plan & billing</h1><p>You're on <b>{CURRENT_PLAN.name}</b>. {CURRENT_PLAN.note}</p></div></div>
+      <div className="page-title">
+        <div>
+          <h1>Plan & billing {billing?.test_mode && <span className="test-badge" title="Stripe test mode: use card 4242 4242 4242 4242. No real money moves.">Test mode</span>}</h1>
+          <p>{statusLine}</p>
+        </div>
+        {billing?.has_customer && <button className="btn" onClick={() => goTo('/billing/portal', {}, 'portal')} disabled={!!busy}><Icon name="card"/>{busy === 'portal' ? 'Opening…' : 'Manage billing'}</button>}
+      </div>
+      {billing?.status === 'past_due' && <section className="card notice-bad">Your last payment didn’t go through. Stripe will retry. Update your card in <b>Manage billing</b> to keep your plan.</section>}
       {recovered > 0 && (
         <section className="card roi">
           <span className="roi-num">{money(recovered)}</span>
@@ -514,19 +544,28 @@ function BillingPage({ summary }) {
         </section>
       )}
       <div className="plans">
-        {PLANS.map((p) => (
-          <section key={p.id} className={`card plan ${p.featured ? 'featured' : ''}`}>
-            {p.featured && <span className="ribbon">Most popular</span>}
-            <h3>{p.name}</h3>
-            <div className="price"><strong>${p.price}</strong><span>/ month</span></div>
-            <p>{p.blurb}</p>
-            {p.checkout
-              ? <a className={`btn block ${p.featured ? 'money' : ''}`} href={p.checkout} target="_blank" rel="noreferrer">Upgrade to {p.name}</a>
-              : <button className="btn block" disabled title={`Set VITE_CHECKOUT_URL_${p.id.toUpperCase()} to enable checkout`}>Checkout coming soon</button>}
-            <ul>{p.features.map((f) => <li key={f}><Icon name="check" size={14}/>{f}</li>)}</ul>
-          </section>
-        ))}
+        {PLANS.map((p) => {
+          const isCurrent = current === p.id
+          const available = billing?.enabled && billing.plans_available?.includes(p.id)
+          return (
+            <section key={p.id} className={`card plan ${p.featured ? 'featured' : ''} ${isCurrent ? 'current' : ''}`}>
+              {isCurrent ? <span className="ribbon current">Your plan</span> : p.featured && <span className="ribbon">Most popular</span>}
+              <h3>{p.name}</h3>
+              <div className="price"><strong>${p.price}</strong><span>/ month</span></div>
+              <p>{p.blurb}</p>
+              {isCurrent
+                ? <button className="btn block" onClick={() => goTo('/billing/portal', {}, 'portal')} disabled={!!busy}>Manage plan</button>
+                : current
+                  ? <button className="btn block" onClick={() => goTo('/billing/portal', {}, 'portal')} disabled={!!busy}>Switch to {p.name}</button>
+                  : available
+                    ? <button className={`btn block ${p.featured ? 'money' : ''}`} onClick={() => goTo('/billing/checkout', { plan: p.id }, p.id)} disabled={!!busy}>{busy === p.id ? 'Opening checkout…' : `Upgrade to ${p.name}`}</button>
+                    : <button className="btn block" disabled title="Payments aren't set up on the server yet">Checkout coming soon</button>}
+              <ul>{p.features.map((f) => <li key={f}><Icon name="check" size={14}/>{f}</li>)}</ul>
+            </section>
+          )
+        })}
       </div>
+      <p className="muted billing-fine">Payments are handled by Stripe. Skopli never sees your card details. Cancel any time from Manage billing.</p>
     </>
   )
 }
@@ -746,6 +785,7 @@ export default function App() {
   const [drafts, setDrafts] = useState([])
   const [clients, setClients] = useState([])
   const [summary, setSummary] = useState(null)
+  const [billing, setBilling] = useState(null)
   const [emailStatus, setEmailStatus] = useState(null)
   const [selectedId, setSelectedId] = useState(null)
   const [search, setSearch] = useState('')
@@ -786,6 +826,15 @@ export default function App() {
     if (!currentUser) return
     refreshData()
     api.get('/email/status').then(setEmailStatus).catch(() => setEmailStatus({ configured: false }))
+    // Back from Stripe Checkout: confirm with Stripe right away (the webhook may still be on its way).
+    const params = new URLSearchParams(window.location.search)
+    const outcome = params.get('checkout'), sessionId = params.get('session_id')
+    if (outcome) window.history.replaceState(null, '', window.location.pathname + window.location.hash)
+    const loadBilling = outcome === 'success' && sessionId
+      ? api.post(`/billing/confirm?session_id=${encodeURIComponent(sessionId)}`).then((b) => { showToast(`Welcome to ${planName(b.plan)}! Your plan is active.`); return b })
+      : api.get('/billing/status')
+    loadBilling.then(setBilling).catch(() => setBilling({ enabled: false }))
+    if (outcome === 'cancelled') showToast('Checkout cancelled. You haven’t been charged.')
   }, [currentUser, refreshData])
 
   const escalationFor = useCallback((id) => escalations.find((e) => e.related_request_id === id), [escalations])
@@ -911,9 +960,9 @@ export default function App() {
         <nav aria-label="Account">{NAV_ACCOUNT.map(navButton)}</nav>
         <div className="sidebar-foot">
           <div className="plan-card">
-            <span className="label">{CURRENT_PLAN.name}</span>
+            <span className="label">{billing?.plan ? `${planName(billing.plan)} plan` : CURRENT_PLAN.name}</span>
             <strong><em><CountUp value={summary?.extras_amount} format={money}/></em> recovered</strong>
-            <p>{CURRENT_PLAN.note}</p>
+            <p>{billing?.plan ? (billing.cancel_at_period_end ? `Ends ${longDate(billing.current_period_end)}` : `Renews ${longDate(billing.current_period_end)}`) : CURRENT_PLAN.note}</p>
             <button className="btn sm" onClick={() => go('billing')}>See plans</button>
           </div>
           <AccountMenu user={currentUser} go={go} signOut={signOut}/>
@@ -938,7 +987,7 @@ export default function App() {
           {view === 'overview' && <OverviewPage user={currentUser} requests={requests} lists={lists} summary={summary} clients={clients} emailStatus={emailStatus} escalationFor={escalationFor} openEmail={openEmail} go={go} runCycle={runCycle} running={running}/>}
           {view === 'inbox' && <InboxPage filter={filter} setFilter={setFilter} lists={lists} visible={visible} loading={loading} selected={selected} setSelectedId={setSelectedId} escalationFor={escalationFor} drafts={drafts} onResolve={resolve} onPrice={price} showToast={showToast} runCycle={runCycle} running={running} search={search}/>}
           {view === 'clients' && <ClientsPage clients={clients} summary={summary} reload={refreshData} showToast={showToast}/>}
-          {view === 'billing' && <BillingPage summary={summary}/>}
+          {view === 'billing' && <BillingPage summary={summary} billing={billing} showToast={showToast}/>}
           {view === 'settings' && <SettingsPage emailStatus={emailStatus} setEmailStatus={setEmailStatus} showToast={showToast} onCleared={refreshData} theme={theme} setTheme={setTheme}/>}
         </main>
       </div>

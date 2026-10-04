@@ -23,6 +23,7 @@ from app.schemas import (
 from app.auth import signup_user, login_user, get_user_by_token, logout_user
 from app import oauth
 from app import password_reset
+from app import billing
 from app.live_clients.email_client import get_credentials, test_email_connection
 
 app = FastAPI(title="Skopli Agent API")
@@ -51,6 +52,7 @@ def get_current_user(authorization: Optional[str] = Header(None), session: Optio
 def on_startup():
     init_db()
     password_reset.init_reset_table()
+    billing.init_billing_table()
 
 app.add_middleware(
     CORSMiddleware,
@@ -416,3 +418,6 @@ def clear_data(user: Dict[str, Any] = Depends(get_current_user)):
     if os.environ.get("DEMO_INBOX", "false").lower() == "true":
         reset_mock_inbox()
     return {"status": "cleared", "message": "All data cleared. Run a new cycle to process real emails."}
+
+# ── Plans & billing (Stripe) ────────────────────────────────
+app.include_router(billing.build_router(get_current_user))

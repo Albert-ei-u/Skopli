@@ -9,3 +9,4 @@ strands-agents-tools
 google-genai
 psycopg[binary]
 cryptography
+stripe

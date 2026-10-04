@@ -353,6 +353,12 @@ details[open].case-section summary::after { content: '−'; }
 .roi .roi-num { font-family: var(--mono); font-size: 22px; font-weight: 600; color: var(--billable); }
 .roi p { color: var(--ink-2); flex: 1; min-width: 220px; }
 
+.test-badge { display: inline-block; vertical-align: middle; margin-left: 10px; padding: 3px 9px; border-radius: 999px; background: var(--unclear-wash); color: var(--unclear); font-family: var(--mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
+.plan.current { border-color: var(--inscope); box-shadow: 0 0 0 1px var(--inscope), var(--shadow); }
+.plan .ribbon.current { background: var(--inscope); }
+.notice-bad { padding: 14px 18px; border-color: var(--billable); background: var(--billable-wash); color: var(--billable); }
+.billing-fine { font-size: 12.5px; text-align: center; }
+
 /* ─── Settings ─── */
 .status-line { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--rule); }
 .status-line .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-3); flex: none; }
