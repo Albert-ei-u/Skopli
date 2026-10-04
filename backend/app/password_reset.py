@@ -3,17 +3,20 @@
 Only a SHA-256 hash of the reset code is stored, so a leaked database can't be used to reset accounts.
 Using a link signs out every other session of that account.
 
-Emails go out over SMTP (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, MAIL_FROM). A Gmail account
-with an app password works. Without SMTP configured the link is printed to the server log, which is
-enough for local testing.
+Emails go out through Brevo's HTTP API (BREVO_API_KEY + MAIL_FROM, a sender verified in Brevo), or over
+SMTP (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD) where the host allows it. With neither configured the
+link is printed to the server log, which is enough for local testing.
 """
 import hashlib
 import os
 import secrets
 import smtplib
 import time
+
+import httpx
 from datetime import datetime, timedelta
 from email.message import EmailMessage
+from email.utils import parseaddr
 from typing import Dict, Optional, Tuple
 
 from app.auth import SUPABASE_ENABLED, _supabase_auth, _hash_pwd, create_token
@@ -42,11 +45,30 @@ def init_reset_table():
     conn.close()
 
 
-def _send_email(to: str, subject: str, body: str) -> bool:
-    host, user, password = os.getenv("SMTP_HOST", ""), os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASSWORD", "")
-    if not (host and user and password):
-        print(f"[Password reset] SMTP not configured. Email to {to}:\n{body}")
+def _send_via_brevo(api_key: str, to: str, subject: str, body: str) -> bool:
+    """Brevo's HTTP API (port 443), which works on hosts that block SMTP ports, e.g. Render's free plan."""
+    name, address = parseaddr(os.getenv("MAIL_FROM", ""))
+    if not address:
+        print("[Email] MAIL_FROM is not set. It must be a sender verified in Brevo, e.g. Skopli <you@gmail.com>.")
         return False
+    try:
+        response = httpx.post("https://api.brevo.com/v3/smtp/email", timeout=15, headers={"api-key": api_key, "accept": "application/json"}, json={
+            "sender": {"name": name or "Skopli", "email": address},
+            "to": [{"email": to}],
+            "subject": subject,
+            "textContent": body,
+        })
+        if response.status_code >= 300:
+            print(f"[Email] Brevo refused the email to {to}: {response.status_code} {response.text[:200]}")
+            return False
+        return True
+    except httpx.HTTPError as e:
+        print(f"[Email] Could not reach Brevo: {e}")
+        return False
+
+
+def _send_via_smtp(to: str, subject: str, body: str) -> bool:
+    host, user, password = os.getenv("SMTP_HOST", ""), os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASSWORD", "")
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = subject, os.getenv("MAIL_FROM", f"Skopli <{user}>"), to
     msg.set_content(body)
@@ -57,8 +79,19 @@ def _send_email(to: str, subject: str, body: str) -> bool:
             smtp.send_message(msg)
         return True
     except Exception as e:
-        print(f"[Password reset] Could not send email to {to}: {e}")
+        print(f"[Email] Could not send email to {to} over SMTP: {e}")
         return False
+
+
+def _send_email(to: str, subject: str, body: str) -> bool:
+    """Send with Brevo's API if BREVO_API_KEY is set, otherwise SMTP; with neither, print it to the log."""
+    brevo_key = os.getenv("BREVO_API_KEY", "").strip()
+    if brevo_key:
+        return _send_via_brevo(brevo_key, to, subject, body)
+    if os.getenv("SMTP_HOST") and os.getenv("SMTP_USER") and os.getenv("SMTP_PASSWORD"):
+        return _send_via_smtp(to, subject, body)
+    print(f"[Email] No email service configured (set BREVO_API_KEY). Email to {to}:\n{body}")
+    return False
 
 
 def request_reset(email: str) -> None:
