@@ -31,7 +31,15 @@ def _key() -> str:
 
 
 def _price_ids() -> Dict[str, str]:
-    return {plan: os.getenv(f"STRIPE_PRICE_{plan.upper()}", "").strip() for plan in PLANS}
+    """Plan -> Stripe price ID. Values that aren't price IDs (e.g. "$19") are ignored, with a hint in the log."""
+    ids = {}
+    for plan in PLANS:
+        value = os.getenv(f"STRIPE_PRICE_{plan.upper()}", "").strip()
+        if value and not value.startswith("price_"):
+            print(f"[Billing] STRIPE_PRICE_{plan.upper()}={value!r} is not a Stripe price ID (they start with price_). Run scripts/stripe_setup.py.")
+            value = ""
+        ids[plan] = value
+    return ids
 
 
 def _plan_for_price(price_id: str) -> Optional[str]:
