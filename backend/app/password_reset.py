@@ -59,8 +59,10 @@ def _send_via_brevo(api_key: str, to: str, subject: str, body: str) -> bool:
             "textContent": body,
         })
         if response.status_code >= 300:
-            print(f"[Email] Brevo refused the email to {to}: {response.status_code} {response.text[:200]}")
+            print(f"[Email] Brevo refused the email to {to}: {response.status_code} {response.text[:200]}", flush=True)
             return False
+        message_id = (response.json() or {}).get("messageId", "") if response.text else ""
+        print(f"[Email] Brevo accepted the email to {to} (from {address}) {message_id}. If it doesn't arrive, check spam and Brevo > Transactional > Logs.", flush=True)
         return True
     except httpx.HTTPError as e:
         print(f"[Email] Could not reach Brevo: {e}")
@@ -99,6 +101,7 @@ def request_reset(email: str) -> None:
     email = email.strip().lower()
     now = time.time()
     if now - _last_sent.get(email, 0) < 60:
+        print(f"[Password reset] Ignored a repeat request for {email} within a minute.", flush=True)
         return
     _last_sent[email] = now
 
@@ -111,6 +114,8 @@ def request_reset(email: str) -> None:
 
     row = get_user_by_email(email)
     if not row:
+        # Logged for you, never shown to the visitor (the page answers the same either way).
+        print(f"[Password reset] No account for {email}; no email sent.", flush=True)
         return
     code = secrets.token_urlsafe(32)
     expires = (datetime.utcnow() + timedelta(minutes=RESET_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
