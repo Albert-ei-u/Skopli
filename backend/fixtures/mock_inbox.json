@@ -5,7 +5,7 @@
     "subject": "Can we change the homepage layout?",
     "body": "Hey there, we were thinking of moving the hero section below the features. Is this possible under our current contract or do we need a new quote?",
     "date": "2026-09-12T09:00:00Z",
-    "processed": true
+    "processed": false
   },
   {
     "id": "email_002",
@@ -13,7 +13,7 @@
     "subject": "Quick chat about the database migration",
     "body": "Hi, I need to discuss the migration next week. Are you free on Thursday at 2 PM?",
     "date": "2026-09-12T09:30:00Z",
-    "processed": true
+    "processed": false
   },
   {
     "id": "email_003",
@@ -21,7 +21,7 @@
     "subject": "Invoice 104 payment delayed",
     "body": "Hello, unfortunately we will have to delay payment for Invoice 104 by 30 days due to some internal accounting shifts. Let us know if this is ok.",
     "date": "2026-09-12T10:15:00Z",
-    "processed": true
+    "processed": false
   },
   {
     "id": "email_004",
@@ -29,7 +29,7 @@
     "subject": "Need 3 more dashboards",
     "body": "We realized we need 3 extra analytics dashboards for the marketing team. Please go ahead and build them, I assume it's part of the retainer.",
     "date": "2026-09-12T11:00:00Z",
-    "processed": true
+    "processed": false
   },
   {
     "id": "email_005",
@@ -37,7 +37,7 @@
     "subject": "Completed the security review",
     "body": "Just confirming you completed the 5 hours of security review we agreed on yesterday. Thanks!",
     "date": "2026-09-12T14:00:00Z",
-    "processed": true
+    "processed": false
   },
   {
     "id": "email_006",
@@ -45,6 +45,6 @@
     "subject": "Question about API limits",
     "body": "What is the rate limit for the new user endpoint?",
     "date": "2026-09-12T15:00:00Z",
-    "processed": true
+    "processed": false
   }
 ]
