@@ -118,7 +118,8 @@ def status_for(user_id: str) -> Dict[str, Any]:
     active = sub.get("status") in ACTIVE and bool(sub.get("plan"))
     return {
         "enabled": bool(os.getenv("STRIPE_SECRET_KEY")),
-        "test_mode": os.getenv("STRIPE_SECRET_KEY", "").startswith("sk_test_"),
+        "test_mode": os.getenv("STRIPE_SECRET_KEY", "").strip().startswith(("sk_test_", "rk_test_")),
+        "key_type": (os.getenv("STRIPE_SECRET_KEY", "").strip()[:8] or "missing"),
         "plan": sub.get("plan") if active else None,
         "status": sub.get("status"),
         "current_period_end": sub.get("current_period_end"),
@@ -126,6 +127,25 @@ def status_for(user_id: str) -> Dict[str, Any]:
         "has_customer": bool(sub.get("customer_id")),
         "plans_available": [p for p, pid in _price_ids().items() if pid],
     }
+
+
+def _stripe_call(action: str, fn, *args, **kwargs):
+    """Run a Stripe call; turn Stripe's errors into a clear message instead of a crash.
+
+    (A crash returns a 500 without CORS headers, which the browser reports as a confusing CORS error.)
+    """
+    try:
+        return fn(*args, **kwargs)
+    except stripe.AuthenticationError:
+        print(f"[Billing] {action}: Stripe rejected STRIPE_SECRET_KEY. Use the full secret key (sk_test_... / sk_live_...).", flush=True)
+        raise HTTPException(status_code=502, detail="Payments are misconfigured (invalid Stripe key). Please try again later.")
+    except stripe.InvalidRequestError as e:
+        print(f"[Billing] {action}: Stripe said: {e.user_message or e}", flush=True)
+        hint = " Check that the STRIPE_PRICE_* IDs come from the same Stripe account and mode as the secret key." if "price" in str(e).lower() else ""
+        raise HTTPException(status_code=502, detail=f"Stripe couldn't start this: {e.user_message or e}.{hint}")
+    except stripe.StripeError as e:
+        print(f"[Billing] {action}: Stripe error: {e}", flush=True)
+        raise HTTPException(status_code=502, detail="Couldn't reach Stripe. Please try again in a moment.")
 
 
 class CheckoutRequest(BaseModel):
@@ -150,7 +170,7 @@ def build_router(get_current_user: Callable) -> APIRouter:
         if current["plan"]:
             raise HTTPException(status_code=400, detail="You already have a plan. Use “Manage billing” to change it.")
         sub = get_subscription(user["user_id"]) or {}
-        session = stripe.checkout.Session.create(
+        session = _stripe_call("checkout", stripe.checkout.Session.create,
             api_key=key,
             mode="subscription",
             line_items=[{"price": price, "quantity": 1}],
@@ -169,7 +189,7 @@ def build_router(get_current_user: Callable) -> APIRouter:
     def confirm_checkout(session_id: str, user: Dict[str, Any] = Depends(get_current_user)):
         """Called when the user returns from Checkout, so the plan shows at once even if the webhook is slow."""
         key = _key()
-        session = _plain(stripe.checkout.Session.retrieve(session_id, api_key=key, expand=["subscription"]))
+        session = _plain(_stripe_call("confirm", stripe.checkout.Session.retrieve, session_id, api_key=key, expand=["subscription"]))
         if session.get("client_reference_id") != user["user_id"]:
             raise HTTPException(status_code=403, detail="That checkout belongs to another account.")
         if session.get("subscription"):
@@ -183,7 +203,7 @@ def build_router(get_current_user: Callable) -> APIRouter:
         sub = get_subscription(user["user_id"]) or {}
         if not sub.get("customer_id"):
             raise HTTPException(status_code=400, detail="You don't have a billing account yet. Choose a plan first.")
-        portal = stripe.billing_portal.Session.create(api_key=key, customer=sub["customer_id"], return_url=f"{FRONTEND_URL}/app#billing")
+        portal = _stripe_call("portal", stripe.billing_portal.Session.create, api_key=key, customer=sub["customer_id"], return_url=f"{FRONTEND_URL}/app#billing")
         return {"url": portal.url}
 
     @router.post("/webhook")
@@ -200,7 +220,7 @@ def build_router(get_current_user: Callable) -> APIRouter:
 
         obj = _plain(event["data"]["object"])
         if event["type"] == "checkout.session.completed" and obj.get("subscription"):
-            sub = stripe.Subscription.retrieve(obj["subscription"], api_key=_key())
+            sub = _stripe_call("webhook", stripe.Subscription.retrieve, obj["subscription"], api_key=_key())
             _sync_subscription(sub, obj.get("client_reference_id"))
         elif event["type"] in ("customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted"):
             _sync_subscription(obj)
