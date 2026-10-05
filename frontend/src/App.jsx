@@ -273,7 +273,7 @@ function CaseFile({ email, escalation, draft, onResolve, onPrice, showToast }) {
 
 /* ─── Pages ─── */
 
-function OverviewPage({ user, requests, lists, summary, clients, emailStatus, escalationFor, openEmail, go, runCycle, running }) {
+function OverviewPage({ user, requests, lists, summary, clients, emailStatus, escalationFor, openEmail, go, runCycle, running, billing }) {
   const steps = [
     { done: !!emailStatus?.configured, title: 'Connect your inbox', text: emailStatus?.configured ? emailStatus.address : 'Skopli reads client email from your own inbox.', action: ['Open settings', () => go('settings')] },
     { done: clients.length > 0, title: 'Add your client agreements', text: 'What each client is paying for, and what they aren’t.', action: ['Add clients', () => go('clients')] },
@@ -288,6 +288,12 @@ function OverviewPage({ user, requests, lists, summary, clients, emailStatus, es
         <div><h1>Welcome back, {firstName}</h1><p>Here's what your clients asked for, and what it's worth.</p></div>
       </div>
 
+      {billing?.entitlements?.tier === 'none' && (
+        <section className="card notice-bad trial-ended">
+          <span>Your free trial has ended. Your clients and results are safe. Choose a plan to keep checking client email.</span>
+          <button className="btn money" onClick={() => go('billing')}>Choose a plan</button>
+        </section>
+      )}
       {done < steps.length && (
         <section className="card setup">
           <div className="setup-intro">
@@ -437,7 +443,7 @@ function ClientEditor({ client, onSave, onCancel, onDelete }) {
   )
 }
 
-function ClientsPage({ clients, summary, reload, showToast }) {
+function ClientsPage({ clients, summary, reload, showToast, billing, go }) {
   const [editing, setEditing] = useState(null)
   const paged = usePaged(clients, clients.length)
   const stats = Object.fromEntries((summary?.clients || []).map((c) => [c.client_id, c]))
@@ -460,7 +466,9 @@ function ClientsPage({ clients, summary, reload, showToast }) {
     <>
       <div className="page-title">
         <div><h1>{editing ? (editing.client_id ? editing.name : 'New client') : 'Clients'}</h1><p>{editing ? 'Skopli checks every request from this client against this agreement.' : 'What each client agreed to. Skopli checks every request against these.'}</p></div>
-        {!editing && <button className="btn primary" onClick={() => setEditing({})}><Icon name="plus"/>Add client</button>}
+        {!editing && (billing?.entitlements && !billing.entitlements.can_add_client
+          ? <button className="btn primary" onClick={() => go('billing')} title="Your plan's client limit is reached"><Icon name="plus"/>Upgrade to add clients</button>
+          : <button className="btn primary" onClick={() => setEditing({})}><Icon name="plus"/>Add client</button>)}
       </div>
 
       {editing && <ClientEditor client={editing} onSave={save} onCancel={() => setEditing(null)} onDelete={remove}/>}
@@ -503,6 +511,18 @@ function ClientsPage({ clients, summary, reload, showToast }) {
 }
 
 const planName = (id) => PLANS.find((p) => p.id === id)?.name || 'Free'
+
+function UsageBar({ label, used, limit }) {
+  const unlimited = limit === null || limit === undefined
+  const pct = unlimited ? 8 : Math.min(100, Math.round((used / Math.max(1, limit)) * 100))
+  return (
+    <div className={`usage ${!unlimited && pct >= 90 ? 'hot' : ''}`}>
+      <div className="usage-top"><span>{label}</span><b className="mono">{used.toLocaleString()}{unlimited ? '' : ` / ${limit.toLocaleString()}`}</b></div>
+      <div className="usage-bar"><i style={{ width: `${pct}%` }}/></div>
+      {unlimited && <small>Unlimited</small>}
+    </div>
+  )
+}
 const longDate = (iso) => iso ? new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' }) : ''
 
 function BillingPage({ summary, billing, showToast }) {
@@ -525,7 +545,12 @@ function BillingPage({ summary, billing, showToast }) {
         : billing.status === 'past_due'
           ? `${planName(current)} plan · payment failed, please update your card`
           : `${planName(current)} plan · renews ${longDate(billing.current_period_end)}`
-      : `${CURRENT_PLAN.name}. ${CURRENT_PLAN.note}`
+      : billing.entitlements?.tier === 'trial'
+        ? `Free Pro trial · ${plural(billing.entitlements.trial_days_left, 'day')} left. Choose a plan to keep going after ${longDate(billing.entitlements.trial_ends_at)}.`
+        : billing.entitlements?.tier === 'none'
+          ? 'Your free trial has ended. Choose a plan to keep checking client email.'
+          : `${CURRENT_PLAN.name}. ${CURRENT_PLAN.note}`
+  const ent = billing?.entitlements
 
   return (
     <>
@@ -536,6 +561,16 @@ function BillingPage({ summary, billing, showToast }) {
         </div>
         {billing?.has_customer && <button className="btn" onClick={() => goTo('/billing/portal', {}, 'portal')} disabled={!!busy}><Icon name="card"/>{busy === 'portal' ? 'Opening…' : 'Manage billing'}</button>}
       </div>
+      {ent?.tier === 'none' && <section className="card notice-bad">Your free trial has ended. Your clients and results are safe. Pick a plan below to keep checking email and adding clients.</section>}
+      {ent && (
+        <section className="card usage-card">
+          <div className="card-head"><div><h2>This month</h2><p>{ent.label}{ent.limits.auto_checks ? ' · automatic checks every 15 minutes' : ' · checks when you click “Check inbox”'}</p></div></div>
+          <div className="card-body usage-grid">
+            <UsageBar label="Client emails checked" used={ent.usage.emails_this_month} limit={ent.limits.emails_per_month}/>
+            <UsageBar label="Clients" used={ent.usage.clients} limit={ent.limits.clients}/>
+          </div>
+        </section>
+      )}
       {billing?.status === 'past_due' && <section className="card notice-bad">Your last payment didn’t go through. Stripe will retry. Update your card in <b>Manage billing</b> to keep your plan.</section>}
       {recovered > 0 && (
         <section className="card roi">
@@ -652,7 +687,42 @@ function MailboxCard({ emailStatus, setEmailStatus, showToast }) {
   )
 }
 
-function SettingsPage({ emailStatus, setEmailStatus, showToast, onCleared, theme, setTheme }) {
+function AutoCheckCard({ billing, setBilling, showToast, go }) {
+  const ent = billing?.entitlements
+  const [busy, setBusy] = useState(false)
+  if (!ent) return null
+  const included = ent.limits.auto_checks
+  const toggle = async () => {
+    setBusy(true)
+    try {
+      const next = await api.post('/settings/auto-check', { enabled: !ent.auto_check_setting })
+      setBilling((b) => ({ ...b, entitlements: next }))
+      showToast(next.auto_check_setting ? 'Automatic checks are on.' : 'Automatic checks are off.')
+    } catch (e) { showToast(e.message, 'error') } finally { setBusy(false) }
+  }
+  return (
+    <section className="card">
+      <div className="card-head"><div><h2>Automatic checks</h2><p>Skopli checks your inbox every 15 minutes, so new requests are waiting for you.</p></div></div>
+      <div className="card-body stack">
+        {included ? (
+          <>
+            <label className="switch-row">
+              <span><b>{ent.auto_check_setting ? 'On' : 'Off'}</b><small>{ent.last_auto_check ? `Last automatic check ${new Date(ent.last_auto_check).toLocaleString()}` : 'Runs once your inbox is connected and you have a client.'}</small></span>
+              <button type="button" role="switch" aria-checked={ent.auto_check_setting} className={`switch ${ent.auto_check_setting ? 'on' : ''}`} onClick={toggle} disabled={busy}><i/></button>
+            </label>
+          </>
+        ) : (
+          <>
+            <p>Included with Pro and Studio. On {ent.label}, Skopli checks when you click “Check inbox”.</p>
+            <div className="actions"><button className="btn" onClick={() => go('billing')}>See plans</button></div>
+          </>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function SettingsPage({ emailStatus, setEmailStatus, showToast, onCleared, theme, setTheme, billing, setBilling, go }) {
   const [checking, setChecking] = useState(false)
   const verify = async () => {
     setChecking(true)
@@ -669,7 +739,10 @@ function SettingsPage({ emailStatus, setEmailStatus, showToast, onCleared, theme
     <>
       <div className="page-title"><div><h1>Settings</h1><p>Your inbox connection, appearance and data.</p></div></div>
       <div className="grid-2">
-        <MailboxCard emailStatus={emailStatus} setEmailStatus={setEmailStatus} showToast={showToast}/>
+        <div className="stack">
+          <MailboxCard emailStatus={emailStatus} setEmailStatus={setEmailStatus} showToast={showToast}/>
+          <AutoCheckCard billing={billing} setBilling={setBilling} showToast={showToast} go={go}/>
+        </div>
         <div className="stack">
           <section className="card">
             <div className="card-head"><div><h2>Appearance</h2><p>Follow your system, or pick one.</p></div></div>
@@ -818,6 +891,7 @@ export default function App() {
     try {
       const [reqs, escs, drts, cls, sum] = await Promise.all([api.get('/requests'), api.get('/escalations'), api.get('/drafts'), api.get('/clients'), api.get('/scope/summary')])
       setRequests([...reqs].reverse()); setEscalations(escs); setDrafts(drts); setClients(cls); setSummary(sum)
+      api.get('/billing/status').then(setBilling).catch(() => {})
     } catch (e) {
       showToast(e.message === 'Failed to fetch' ? 'Cannot reach the Skopli server. Is the backend running?' : e.message, 'error')
     } finally { setLoading(false) }
@@ -910,6 +984,7 @@ export default function App() {
     try {
       await api.post('/cycles/run')
     } catch (e) {
+      if (e.status === 402) { showToast(e.message, 'error'); go('billing'); return }
       if (e.status !== 409) { showToast(e.message || 'Could not check the inbox.', 'error'); return }
       // Already running (another tab or an earlier click): just follow that check.
     }
@@ -960,10 +1035,10 @@ export default function App() {
         <nav aria-label="Account">{NAV_ACCOUNT.map(navButton)}</nav>
         <div className="sidebar-foot">
           <div className="plan-card">
-            <span className="label">{billing?.plan ? `${planName(billing.plan)} plan` : CURRENT_PLAN.name}</span>
+            <span className="label">{billing?.plan ? `${planName(billing.plan)} plan` : billing?.entitlements?.tier === 'trial' ? `Pro trial · ${plural(billing.entitlements.trial_days_left, 'day')} left` : billing?.entitlements?.tier === 'none' ? 'Trial ended' : CURRENT_PLAN.name}</span>
             <strong><em><CountUp value={summary?.extras_amount} format={money}/></em> recovered</strong>
-            <p>{billing?.plan ? (billing.cancel_at_period_end ? `Ends ${longDate(billing.current_period_end)}` : `Renews ${longDate(billing.current_period_end)}`) : CURRENT_PLAN.note}</p>
-            <button className="btn sm" onClick={() => go('billing')}>See plans</button>
+            <p>{billing?.plan ? (billing.cancel_at_period_end ? `Ends ${longDate(billing.current_period_end)}` : `Renews ${longDate(billing.current_period_end)}`) : billing?.entitlements?.tier === 'none' ? 'Choose a plan to keep checking email.' : billing?.entitlements?.tier === 'trial' ? 'Everything in Pro, free.' : CURRENT_PLAN.note}</p>
+            <button className="btn sm" onClick={() => go('billing')}>{billing?.plan ? 'Manage plan' : 'Choose a plan'}</button>
           </div>
           <AccountMenu user={currentUser} go={go} signOut={signOut}/>
         </div>
@@ -984,11 +1059,11 @@ export default function App() {
 
         <main className="content" key={view}>
           {progress && <CycleProgress progress={progress}/>}
-          {view === 'overview' && <OverviewPage user={currentUser} requests={requests} lists={lists} summary={summary} clients={clients} emailStatus={emailStatus} escalationFor={escalationFor} openEmail={openEmail} go={go} runCycle={runCycle} running={running}/>}
+          {view === 'overview' && <OverviewPage billing={billing} user={currentUser} requests={requests} lists={lists} summary={summary} clients={clients} emailStatus={emailStatus} escalationFor={escalationFor} openEmail={openEmail} go={go} runCycle={runCycle} running={running}/>}
           {view === 'inbox' && <InboxPage filter={filter} setFilter={setFilter} lists={lists} visible={visible} loading={loading} selected={selected} setSelectedId={setSelectedId} escalationFor={escalationFor} drafts={drafts} onResolve={resolve} onPrice={price} showToast={showToast} runCycle={runCycle} running={running} search={search}/>}
-          {view === 'clients' && <ClientsPage clients={clients} summary={summary} reload={refreshData} showToast={showToast}/>}
+          {view === 'clients' && <ClientsPage clients={clients} summary={summary} reload={refreshData} showToast={showToast} billing={billing} go={go}/>}
           {view === 'billing' && <BillingPage summary={summary} billing={billing} showToast={showToast}/>}
-          {view === 'settings' && <SettingsPage emailStatus={emailStatus} setEmailStatus={setEmailStatus} showToast={showToast} onCleared={refreshData} theme={theme} setTheme={setTheme}/>}
+          {view === 'settings' && <SettingsPage billing={billing} setBilling={setBilling} go={go} emailStatus={emailStatus} setEmailStatus={setEmailStatus} showToast={showToast} onCleared={refreshData} theme={theme} setTheme={setTheme}/>}
         </main>
       </div>
 

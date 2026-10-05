@@ -61,6 +61,10 @@ def init_billing_table():
     )
     """)
     conn.commit()
+    from app.db import _add_column
+    for col, coltype in (("trial_ends_at", "TEXT"), ("auto_check", "INTEGER"), ("last_auto_check", "TEXT")):
+        _add_column(conn, "subscriptions", col, coltype)
+    conn.commit()
     conn.close()
 
 
@@ -74,7 +78,8 @@ def get_subscription(user_id: str) -> Optional[Dict[str, Any]]:
 def _save(user_id: str, **fields):
     current = get_subscription(user_id) or {}
     merged = {**current, **fields, "owner_user_id": user_id}
-    cols = ["owner_user_id", "customer_id", "subscription_id", "plan", "status", "current_period_end", "cancel_at_period_end"]
+    cols = ["owner_user_id", "customer_id", "subscription_id", "plan", "status", "current_period_end", "cancel_at_period_end",
+            "trial_ends_at", "auto_check", "last_auto_check"]
     conn = get_connection()
     conn.execute("DELETE FROM subscriptions WHERE owner_user_id = ?", (user_id,))
     conn.execute(f"INSERT INTO subscriptions ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
@@ -126,6 +131,7 @@ def status_for(user_id: str) -> Dict[str, Any]:
         "cancel_at_period_end": bool(sub.get("cancel_at_period_end")),
         "has_customer": bool(sub.get("customer_id")),
         "plans_available": [p for p, pid in _price_ids().items() if pid],
+        "entitlements": __import__("app.entitlements", fromlist=["for_user"]).for_user(user_id),
     }
 
 

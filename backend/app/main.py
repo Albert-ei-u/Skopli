@@ -24,6 +24,8 @@ from app.auth import signup_user, login_user, get_user_by_token, logout_user
 from app import oauth
 from app import password_reset
 from app import billing
+from app import entitlements
+from app import scheduler
 from app.live_clients.email_client import get_credentials, test_email_connection
 
 app = FastAPI(title="Skopli Agent API")
@@ -53,6 +55,7 @@ def on_startup():
     init_db()
     password_reset.init_reset_table()
     billing.init_billing_table()
+    scheduler.start(start_check)
 
 app.add_middleware(
     CORSMiddleware,
@@ -202,18 +205,37 @@ def _cycle_worker(user_id: str, lock: threading.Lock):
 def cycle_status(user: Dict[str, Any] = Depends(get_current_user)):
     return _cycle_progress.get(user["user_id"]) or {"running": False, "stage": "idle"}
 
+def start_check(uid: str, source: str = "manual") -> bool:
+    """Start a background check for this account. False if one is already running.
+    Used by the "Check inbox" button and by the automatic checker."""
+    # State is saved by rewriting the user's rows, so two overlapping cycles would overwrite each other.
+    lock = _cycle_locks.setdefault(uid, threading.Lock())
+    if not lock.acquire(blocking=False):
+        return False
+    _cycle_progress[uid] = {"running": True, "stage": "connecting", "message": "Connecting to your inbox", "started_at": time.time(),
+                            "total": 0, "done": 0, "current": None, "skipped": {}, "result": None, "error": None, "source": source}
+    threading.Thread(target=_cycle_worker, args=(uid, lock), daemon=True).start()
+    return True
+
 @app.post("/cycles/run")
 def run_cycle(user: Dict[str, Any] = Depends(get_current_user)):
     """Start a check in the background; poll /cycles/status for progress and the result."""
-    # State is saved by rewriting the user's rows, so two overlapping cycles would overwrite each other.
-    uid = user["user_id"]
-    lock = _cycle_locks.setdefault(uid, threading.Lock())
-    if not lock.acquire(blocking=False):
+    blocked = entitlements.check_blocked_reason(entitlements.for_user(user["user_id"]))
+    if blocked:
+        raise HTTPException(status_code=402, detail=blocked)
+    if not start_check(user["user_id"]):
         raise HTTPException(status_code=409, detail="A check is already running.")
-    _cycle_progress[uid] = {"running": True, "stage": "connecting", "message": "Connecting to your inbox", "started_at": time.time(),
-                            "total": 0, "done": 0, "current": None, "skipped": {}, "result": None, "error": None}
-    threading.Thread(target=_cycle_worker, args=(uid, lock), daemon=True).start()
     return {"status": "started"}
+
+class AutoCheckSetting(BaseModel):
+    enabled: bool
+
+@app.post("/settings/auto-check")
+def set_auto_check(req: AutoCheckSetting, user: Dict[str, Any] = Depends(get_current_user)):
+    """Turn automatic inbox checks on or off (they only run on plans that include them)."""
+    entitlements.for_user(user["user_id"])  # make sure the account row exists
+    billing._save(user["user_id"], auto_check=1 if req.enabled else 0)
+    return entitlements.for_user(user["user_id"])
 
 @app.get("/requests", response_model=List[RequestItem])
 def get_requests(user: Dict[str, Any] = Depends(get_current_user)):
@@ -298,6 +320,10 @@ def get_clients(user: Dict[str, Any] = Depends(get_current_user)):
 def save_client(client: ClientIn, user: Dict[str, Any] = Depends(get_current_user)):
     if client.client_id and not get_client(user["user_id"], client.client_id):
         raise HTTPException(status_code=404, detail="Client not found")
+    if not client.client_id:  # editing existing clients is always allowed; adding new ones follows the plan
+        blocked = entitlements.client_blocked_reason(entitlements.for_user(user["user_id"]))
+        if blocked:
+            raise HTTPException(status_code=402, detail=blocked)
     return upsert_client(user["user_id"], client.model_dump())
 
 @app.delete("/clients/{client_id}")

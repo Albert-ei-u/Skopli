@@ -332,6 +332,15 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
     demo_inbox = not live_mode and os.environ.get("DEMO_INBOX", "false").lower() == "true"
 
     skipped = {"newsletters": 0, "not_clients": 0}
+    from app import entitlements
+    ent = entitlements.for_user(user_id)
+    blocked = entitlements.check_blocked_reason(ent)
+    if blocked:
+        report(stage="reading", message=blocked)
+        if stats is not None:
+            stats.update(skipped, needs_plan=True, reason=blocked)
+        return []
+    email_budget = ent["emails_left_this_month"]
     if not live_mode and not demo_inbox:
         report(stage="reading", message="No inbox connected")
         if stats is not None:
@@ -347,10 +356,11 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
             already_seen=get_seen_keys(user_id),
             is_wanted=lambda sender: scope.match_client(clients, sender, sender) is not None,
             stats=skipped, memory=memory, progress=report,
+            limit=min(10, email_budget),
         )
         save_mailbox_memory(user_id, memory)
     else:
-        emails = fetch_unprocessed_emails()
+        emails = fetch_unprocessed_emails()[:email_budget]
 
     actions_taken = []
     jobs = []  # (email, client, client_name, req_type, check, request_id)
