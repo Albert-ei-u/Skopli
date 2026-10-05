@@ -1,11 +1,13 @@
 import os
-from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response, Cookie
+from fastapi import FastAPI, HTTPException, Header, Depends, Request, Response, Cookie, UploadFile, File
 from fastapi.responses import RedirectResponse
+from fastapi.concurrency import run_in_threadpool
 from urllib.parse import quote
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Any, Dict, Optional
 import uuid
+from datetime import datetime
 import threading
 import time
 import json
@@ -26,6 +28,10 @@ from app import password_reset
 from app import billing
 from app import entitlements
 from app import scheduler
+from app import contract_extract
+from app import invoicing
+from app import digest
+from app import sharing
 from app.live_clients.email_client import get_credentials, test_email_connection
 
 app = FastAPI(title="Skopli Agent API")
@@ -55,6 +61,8 @@ def on_startup():
     init_db()
     password_reset.init_reset_table()
     billing.init_billing_table()
+    invoicing.init_invoice_table()
+    sharing.init_links_table()
     scheduler.start(start_check)
 
 app.add_middleware(
@@ -247,6 +255,106 @@ def get_drafts(user: Dict[str, Any] = Depends(get_current_user)):
     state = load_state(user["user_id"])
     return state.get("drafts", [])
 
+class DraftEdit(BaseModel):
+    body: str
+
+def _find_draft(state, draft_id):
+    draft = next((d for d in state.get("drafts", []) if d.get("draft_id") == draft_id), None)
+    if not draft:
+        raise HTTPException(status_code=404, detail="Draft not found")
+    return draft
+
+@app.post("/drafts/{draft_id}")
+def edit_draft(draft_id: str, req: DraftEdit, user: Dict[str, Any] = Depends(get_current_user)):
+    """Save your edits to a draft reply."""
+    if not req.body.strip():
+        raise HTTPException(status_code=400, detail="The reply can't be empty.")
+    state = load_state(user["user_id"])
+    draft = _find_draft(state, draft_id)
+    draft["body"] = req.body.strip()[:20000]
+    save_state(state, user["user_id"])
+    return draft
+
+@app.post("/drafts/{draft_id}/gmail")
+def draft_to_gmail(draft_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+    """Put the (edited) reply in the Drafts folder of your connected inbox, ready to send."""
+    state = load_state(user["user_id"])
+    draft = _find_draft(state, draft_id)
+    box = get_mailbox(user["user_id"], with_password=True)
+    if not box:
+        raise HTTPException(status_code=400, detail="Connect your inbox in Settings first.")
+    request = next((r for r in state["requests"] if r["request_id"] == draft.get("request_id")), {})
+    from app.live_clients.email_client import save_draft_replies
+    saved = save_draft_replies([(request.get("sender") or draft["client_name"], request.get("summary") or "Your request", draft["body"])], box)
+    if not saved:
+        raise HTTPException(status_code=502, detail="Couldn't reach your inbox. Try again in a moment.")
+    return {"saved": True, "address": box["address"]}
+
+# ── Change orders: the client said yes (or no) to a billable extra ──
+class AcceptExtra(BaseModel):
+    amount: Optional[float] = None
+
+def _extra_request(state, request_id):
+    request = next((r for r in state["requests"] if r["request_id"] == request_id), None)
+    if not request:
+        raise HTTPException(status_code=404, detail="Request not found")
+    if request.get("scope_verdict") != "out_of_scope":
+        raise HTTPException(status_code=400, detail="Only billable extras can be accepted or declined.")
+    return request
+
+def _accept_extra(uid: str, request_id: str, amount_override: Optional[float] = None, how: str = "you") -> Dict[str, Any]:
+    """Shared by "Client accepted" in the app and the client's own approval link."""
+    req = AcceptExtra(amount=amount_override)
+    state = load_state(uid)
+    request = _extra_request(state, request_id)
+    amount = req.amount if req.amount is not None else request.get("est_amount")
+    if not amount or amount <= 0:
+        raise HTTPException(status_code=400, detail="Set the agreed price first.")
+    agreed = datetime.utcnow().strftime("%d %b %Y")
+    client = get_client(uid, request["client_id"]) if request.get("client_id") else None
+    if client:
+        line = f"Change order: {request.get('summary') or 'extra work'} (${amount:,.0f}, agreed {agreed})"
+        client["deliverables"] = ((client.get("deliverables") or "").rstrip() + "\n" + line).strip()
+        client["project_fee"] = float(client.get("project_fee") or 0) + float(amount)
+        upsert_client(uid, {k: client.get(k) for k in ("client_id", "name", "contact_emails", "pricing_model", "hourly_rate", "project_fee",
+                                                      "revisions_included", "revisions_used", "deliverables", "exclusions", "notes")})
+    request.update({"scope_verdict": "accepted", "status": "resolved", "est_amount": round(float(amount), 2),
+                    "scope_reason": f"Accepted as a paid change order on {agreed}" + (" by the client, via your approval link." if how == "client" else ".")})
+    for esc in state["escalations"]:
+        if esc.get("related_request_id") == request_id:
+            esc["resolved"] = True
+    state["deliverables"].append({"entry_id": str(uuid.uuid4()), "request_id": request_id, "client_name": request["client_name"],
+                                  "description": f"Change order: {request.get('summary') or 'extra work'}", "hours": request.get("est_hours") or 0,
+                                  "date_logged": datetime.utcnow().isoformat(), "amount": round(float(amount), 2), "kind": "extra"})
+    save_state(state, uid)
+    return {"request": request, "client": get_client(uid, request["client_id"]) if client else None}
+
+
+@app.post("/requests/{request_id}/accept")
+def accept_extra(request_id: str, req: AcceptExtra, user: Dict[str, Any] = Depends(get_current_user)):
+    """The client agreed to pay: add the work to their agreement and fee, and log it as billable."""
+    return _accept_extra(user["user_id"], request_id, req.amount)
+
+@app.post("/requests/{request_id}/decline")
+def decline_extra(request_id: str, user: Dict[str, Any] = Depends(get_current_user)):
+    """The client didn't want the paid extra: close it without changing the agreement."""
+    state = load_state(user["user_id"])
+    request = _extra_request(state, request_id)
+    request.update({"scope_verdict": "declined", "status": "resolved", "scope_reason": "The client decided not to go ahead with this extra."})
+    save_state(state, user["user_id"])
+    return {"request": request}
+
+# ── Read a contract to fill in a new client's agreement ──
+@app.post("/clients/extract")
+async def extract_contract(file: UploadFile = File(...), user: Dict[str, Any] = Depends(get_current_user)):
+    entitlements.require(user["user_id"], "contract_upload")
+    data = await file.read()
+    try:
+        text = contract_extract.document_text(file.filename or "", data)
+        return await run_in_threadpool(contract_extract.extract_agreement, text)
+    except contract_extract.ExtractError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 @app.get("/escalations", response_model=List[EscalationFlag])
 def get_escalations(user: Dict[str, Any] = Depends(get_current_user)):
     state = load_state(user["user_id"])
@@ -343,7 +451,7 @@ def load_sample_clients(user: Dict[str, Any] = Depends(get_current_user)):
 @app.get("/scope/summary")
 def scope_summary(user: Dict[str, Any] = Depends(get_current_user)):
     uid = user["user_id"]
-    extras = [r for r in load_state(uid)["requests"] if r.get("scope_verdict") == "out_of_scope"]
+    extras = [r for r in load_state(uid)["requests"] if r.get("scope_verdict") in ("out_of_scope", "accepted")]
     per_client = []
     for c in list_clients(uid):
         mine = [r for r in extras if r.get("client_id") == c["client_id"]]
@@ -356,6 +464,8 @@ def scope_summary(user: Dict[str, Any] = Depends(get_current_user)):
         "extras_count": len(extras),
         "extras_amount": round(sum(r.get("est_amount") or 0 for r in extras), 2),
         "unpriced_extras": len([r for r in extras if not r.get("est_amount")]),
+        "accepted_count": len([r for r in extras if r.get("scope_verdict") == "accepted"]),
+        "accepted_amount": round(sum(r.get("est_amount") or 0 for r in extras if r.get("scope_verdict") == "accepted"), 2),
         "clients": per_client,
     }
 
@@ -384,6 +494,178 @@ def generate_invoice(req: InvoiceRequest, user_id: Optional[str] = None):
 @app.post("/invoices/generate", response_model=DraftInvoice)
 def generate_invoice_endpoint(req: InvoiceRequest, user: Dict[str, Any] = Depends(get_current_user)):
     return generate_invoice(req, user["user_id"])
+
+# ── Invoices ────────────────────────────────────────────────
+class NewInvoice(BaseModel):
+    client_name: str
+    entry_ids: Optional[List[str]] = None
+    notes: str = ""
+
+class InvoiceStatus(BaseModel):
+    status: str
+
+@app.get("/invoices")
+def get_invoices(user: Dict[str, Any] = Depends(get_current_user)):
+    uid = user["user_id"]
+    return {"invoices": invoicing.list_invoices(uid), "unbilled": invoicing.unbilled(uid), "summary": invoicing.summary(uid),
+            "from": {"name": user.get("name"), "email": user.get("email")}}
+
+@app.post("/invoices")
+def create_invoice(req: NewInvoice, user: Dict[str, Any] = Depends(get_current_user)):
+    try:
+        return invoicing.create_invoice(user["user_id"], req.client_name, req.entry_ids, req.notes)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/invoices/{invoice_id}/status")
+def invoice_status(invoice_id: str, req: InvoiceStatus, user: Dict[str, Any] = Depends(get_current_user)):
+    try:
+        return invoicing.set_status(user["user_id"], invoice_id, req.status)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+# ── Links for clients: online invoice and change-order approval ──
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").rstrip("/")
+
+class SendToClient(BaseModel):
+    to: Optional[str] = None
+    message: str = ""
+
+def _client_address(uid: str, client_id: Optional[str], client_name: str, given: Optional[str]) -> str:
+    if given and "@" in given:
+        return given.strip()
+    client = get_client(uid, client_id) if client_id else next((c for c in list_clients(uid) if c["name"] == client_name), None)
+    emails = [e.strip() for e in ((client or {}).get("contact_emails") or "").split(",") if "@" in e]
+    if not emails:
+        raise HTTPException(status_code=400, detail="This client has no email address on file. Add one to the client, or type it in.")
+    return emails[0]
+
+@app.post("/invoices/{invoice_id}/send")
+def send_invoice(invoice_id: str, req: SendToClient, user: Dict[str, Any] = Depends(get_current_user)):
+    """Email the invoice to the client with a link to view or print it. Replies go to you."""
+    uid = user["user_id"]
+    entitlements.require(uid, "invoice_email")
+    invoice = invoicing.get_invoice(uid, invoice_id)
+    if not invoice or invoice["status"] == "void":
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    to = _client_address(uid, invoice.get("client_id"), invoice["client_name"], req.to)
+    link = f"{FRONTEND_URL}/p/{sharing.create(uid, 'invoice', invoice_id)}"
+    sender = user.get("name") or user.get("email")
+    lines = [f"Hi,", "", (req.message.strip() + "\n") if req.message.strip() else "",
+             f"Here is invoice {invoice['number']} for {invoice_amount(invoice)}, due {invoice['due_date']}.", "",
+             *[f"  - {i['description']}: ${i['amount']:,.2f}" for i in invoice["items"]], "",
+             f"View or print the invoice: {link}", "", "Thank you,", sender]
+    from app.password_reset import _send_email
+    if not _send_email(to, f"Invoice {invoice['number']} from {sender}", "\n".join(l for l in lines if l is not None),
+                       reply_to=user.get("email", ""), sender_name=f"{sender} via Skopli"):
+        raise HTTPException(status_code=502, detail="Couldn't send the email. Try again in a moment.")
+    if invoice["status"] == "draft":
+        invoicing.set_status(uid, invoice_id, "sent")
+    return {"sent": True, "to": to, "link": link}
+
+def invoice_amount(invoice) -> str:
+    return f"${invoice['total_amount']:,.2f}"
+
+@app.post("/requests/{request_id}/approval-link")
+def approval_link(request_id: str, req: Optional[SendToClient] = None, send: bool = False, user: Dict[str, Any] = Depends(get_current_user)):
+    req = req or SendToClient()
+    """A page where the client approves or declines this extra work themselves. Optionally emailed to them."""
+    uid = user["user_id"]
+    entitlements.require(uid, "client_approval")
+    state = load_state(uid)
+    request = _extra_request(state, request_id)
+    if not request.get("est_amount"):
+        raise HTTPException(status_code=400, detail="Set the price first, so the client knows what they're approving.")
+    link = f"{FRONTEND_URL}/p/{sharing.create(uid, 'approval', request_id)}"
+    if not send:
+        return {"link": link}
+    to = _client_address(uid, request.get("client_id"), request["client_name"], req.to or request.get("sender"))
+    sender = user.get("name") or user.get("email")
+    body = "\n".join([f"Hi,", "", f"About your request \u201c{request.get('summary')}\u201d: this is outside what we agreed, so I'd do it as an add-on for ${request['est_amount']:,.0f}.",
+                     "", f"Approve or decline here (takes a few seconds): {link}", "", "Thanks,", sender])
+    from app.password_reset import _send_email
+    if not _send_email(to, f"Approve extra work: {request.get('summary')}", body, reply_to=user.get("email", ""), sender_name=f"{sender} via Skopli"):
+        raise HTTPException(status_code=502, detail="Couldn't send the email. Try again in a moment.")
+    return {"link": link, "sent": True, "to": to}
+
+def _public_link(token: str) -> Dict[str, Any]:
+    link = sharing.resolve(token)
+    if not link:
+        raise HTTPException(status_code=404, detail="This link is invalid or has expired. Ask for a new one.")
+    return link
+
+def _owner(uid: str) -> Dict[str, str]:
+    conn = get_connection_for_owner()
+    row = conn.execute("SELECT name, email FROM users WHERE user_id = ?", (uid,)).fetchone()
+    conn.close()
+    return {"name": row["name"], "email": row["email"]} if row else {"name": "", "email": ""}
+
+def get_connection_for_owner():
+    from app.db import get_connection
+    return get_connection()
+
+@app.get("/public/{token}")
+def public_page(token: str):
+    """What a client sees when they open a link from you (no sign-in)."""
+    link = _public_link(token)
+    uid, owner = link["owner_user_id"], _owner(link["owner_user_id"])
+    if link["kind"] == "invoice":
+        invoice = invoicing.get_invoice(uid, link["ref_id"])
+        if not invoice or invoice["status"] == "void":
+            raise HTTPException(status_code=404, detail="This invoice is no longer available.")
+        return {"kind": "invoice", "from": owner, "invoice": invoice}
+    request = next((r for r in load_state(uid)["requests"] if r["request_id"] == link["ref_id"]), None)
+    if not request:
+        raise HTTPException(status_code=404, detail="This request is no longer available.")
+    return {"kind": "approval", "from": owner, "answered": link["answer"], "request": {
+        "client_name": request["client_name"], "summary": request.get("summary"), "reason": request.get("scope_reason"),
+        "contract_ref": request.get("contract_ref"), "amount": request.get("est_amount"), "hours": request.get("est_hours"),
+        "status": request.get("scope_verdict")}}
+
+class PublicAnswer(BaseModel):
+    answer: str  # "approve" | "decline"
+
+@app.post("/public/{token}/answer")
+def public_answer(token: str, req: PublicAnswer):
+    link = _public_link(token)
+    if link["kind"] != "approval" or req.answer not in ("approve", "decline"):
+        raise HTTPException(status_code=400, detail="This link can't be answered.")
+    if not sharing.answer(token, req.answer):
+        raise HTTPException(status_code=409, detail="You've already answered. Thank you!")
+    uid = link["owner_user_id"]
+    state = load_state(uid)
+    request = next((r for r in state["requests"] if r["request_id"] == link["ref_id"]), None)
+    if request and request.get("scope_verdict") == "out_of_scope":
+        token_ctx = set_current_user(uid)
+        try:
+            if req.answer == "approve":
+                _accept_extra(uid, link["ref_id"], how="client")
+            else:
+                request.update({"scope_verdict": "declined", "status": "resolved", "scope_reason": "The client declined this extra via your approval link."})
+                save_state(state, uid)
+        finally:
+            reset_current_user(token_ctx)
+    return {"answer": req.answer}
+
+# ── Weekly summary email ────────────────────────────────────
+class DigestSetting(BaseModel):
+    enabled: bool
+
+@app.post("/settings/weekly-digest")
+def set_weekly_digest(req: DigestSetting, user: Dict[str, Any] = Depends(get_current_user)):
+    entitlements.for_user(user["user_id"])
+    billing._save(user["user_id"], weekly_digest=1 if req.enabled else 0)
+    return entitlements.for_user(user["user_id"])
+
+@app.post("/digest/send-now")
+def send_digest_now(user: Dict[str, Any] = Depends(get_current_user)):
+    """Send this week's summary to yourself right away (to see what it looks like)."""
+    entitlements.require(user["user_id"], "weekly_digest")
+    if not digest.send(user["user_id"]):
+        raise HTTPException(status_code=502, detail="Couldn't send the email. Check the email settings on the server.")
+    return {"sent": True, "to": user.get("email")}
 
 @app.get("/health")
 def health():

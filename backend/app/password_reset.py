@@ -50,7 +50,7 @@ def init_reset_table():
     conn.close()
 
 
-def _send_via_brevo(api_key: str, to: str, subject: str, body: str) -> bool:
+def _send_via_brevo(api_key: str, to: str, subject: str, body: str, reply_to: str = "", sender_name: str = "") -> bool:
     """Brevo's HTTP API (port 443), which works on hosts that block SMTP ports, e.g. Render's free plan."""
     name, address = parseaddr(os.getenv("MAIL_FROM", ""))
     if not address:
@@ -58,10 +58,11 @@ def _send_via_brevo(api_key: str, to: str, subject: str, body: str) -> bool:
         return False
     try:
         response = httpx.post("https://api.brevo.com/v3/smtp/email", timeout=15, headers={"api-key": api_key, "accept": "application/json"}, json={
-            "sender": {"name": name or "Skopli", "email": address},
+            "sender": {"name": sender_name or name or "Skopli", "email": address},
             "to": [{"email": to}],
             "subject": subject,
             "textContent": body,
+            **({"replyTo": {"email": reply_to}} if reply_to else {}),
         })
         if response.status_code >= 300:
             print(f"[Email] Brevo refused the email to {to}: {response.status_code} {response.text[:200]}", flush=True)
@@ -90,11 +91,11 @@ def _send_via_smtp(to: str, subject: str, body: str) -> bool:
         return False
 
 
-def _send_email(to: str, subject: str, body: str) -> bool:
+def _send_email(to: str, subject: str, body: str, reply_to: str = "", sender_name: str = "") -> bool:
     """Send with Brevo's API if BREVO_API_KEY is set, otherwise SMTP; with neither, print it to the log."""
     brevo_key = os.getenv("BREVO_API_KEY", "").strip()
     if brevo_key:
-        return _send_via_brevo(brevo_key, to, subject, body)
+        return _send_via_brevo(brevo_key, to, subject, body, reply_to, sender_name)
     if os.getenv("SMTP_HOST") and os.getenv("SMTP_USER") and os.getenv("SMTP_PASSWORD"):
         return _send_via_smtp(to, subject, body)
     print(f"[Email] No email service configured (set BREVO_API_KEY). Email to {to}:\n{body}")

@@ -62,7 +62,8 @@ def init_billing_table():
     """)
     conn.commit()
     from app.db import _add_column
-    for col, coltype in (("trial_ends_at", "TEXT"), ("auto_check", "INTEGER"), ("last_auto_check", "TEXT")):
+    for col, coltype in (("trial_ends_at", "TEXT"), ("auto_check", "INTEGER"), ("last_auto_check", "TEXT"),
+                         ("weekly_digest", "INTEGER"), ("last_digest_at", "TEXT")):
         _add_column(conn, "subscriptions", col, coltype)
     conn.commit()
     conn.close()
@@ -79,7 +80,7 @@ def _save(user_id: str, **fields):
     current = get_subscription(user_id) or {}
     merged = {**current, **fields, "owner_user_id": user_id}
     cols = ["owner_user_id", "customer_id", "subscription_id", "plan", "status", "current_period_end", "cancel_at_period_end",
-            "trial_ends_at", "auto_check", "last_auto_check"]
+            "trial_ends_at", "auto_check", "last_auto_check", "weekly_digest", "last_digest_at"]
     conn = get_connection()
     conn.execute("DELETE FROM subscriptions WHERE owner_user_id = ?", (user_id,))
     conn.execute(f"INSERT INTO subscriptions ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",

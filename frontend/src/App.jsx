@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { PLANS, CURRENT_PLAN } from './plans'
 
 const API = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
@@ -23,6 +23,7 @@ const NAV = [
   { id: 'overview', label: 'Overview', icon: 'home' },
   { id: 'inbox', label: 'Inbox', icon: 'inbox' },
   { id: 'clients', label: 'Clients', icon: 'users' },
+  { id: 'invoices', label: 'Invoices', icon: 'dollar' },
 ]
 const NAV_ACCOUNT = [
   { id: 'billing', label: 'Plan & billing', icon: 'card' },
@@ -36,11 +37,31 @@ const FILTERS = [
   { id: 'drafts', label: 'Drafts' },
 ]
 
+// Which Pro features this account has, and a shortcut to the plans page (for lock prompts).
+const PlanContext = createContext({ features: [], go: () => {} })
+function usePlan() {
+  const { features, go, loaded } = useContext(PlanContext)
+  return { has: (f) => !loaded || features.includes(f), go }
+}
+
+function LockedNote({ feature, children }) {
+  const { go } = usePlan()
+  return (
+    <div className="locked-note">
+      <span className="lock-badge">🔒 Pro</span>
+      <span>{children}</span>
+      <button className="btn sm" onClick={() => go('billing')}>Upgrade</button>
+    </div>
+  )
+}
+
 const VERDICT = {
   in_scope: { tag: 'In scope', sub: 'covered' },
   out_of_scope: { tag: 'Billable', sub: 'extra work' },
   unclear: { tag: 'Unclear', sub: 'your call' },
   no_scope: { tag: 'No scope', sub: 'on file' },
+  accepted: { tag: 'Accepted', sub: 'change order' },
+  declined: { tag: 'Declined', sub: 'not going ahead' },
 }
 const STATUS = { open: 'Open', drafted: 'Draft ready', needs_human: 'Waiting on you', resolved: 'Done' }
 
@@ -194,7 +215,66 @@ function PriceForm({ initialHours, submitLabel, onSubmit }) {
   )
 }
 
-function CaseFile({ email, escalation, draft, onResolve, onPrice, showToast }) {
+function DraftEditor({ draft, onSaveDraft, onDraftToGmail, showToast }) {
+  const [editing, setEditing] = useState(false)
+  const [text, setText] = useState(draft.body)
+  const [busy, setBusy] = useState('')
+  useEffect(() => { setText(draft.body) }, [draft.body])
+  const save = async () => { setBusy('save'); const okay = await onSaveDraft(draft.draft_id, text); setBusy(''); if (okay) setEditing(false) }
+  const toGmail = async () => { setBusy('gmail'); await onDraftToGmail(draft.draft_id); setBusy('') }
+  return editing ? (
+    <div className="draft-edit">
+      <textarea value={text} onChange={(e) => setText(e.target.value)} rows={12} aria-label="Edit the reply" autoFocus/>
+      <div className="actions">
+        <button className="btn primary" onClick={save} disabled={!!busy || !text.trim()}>{busy === 'save' ? 'Saving…' : 'Save changes'}</button>
+        <button className="btn quiet" onClick={() => { setText(draft.body); setEditing(false) }}>Cancel</button>
+      </div>
+    </div>
+  ) : (
+    <>
+      <div className="letter">{draft.body}</div>
+      <div className="actions draft-actions">
+        <button className="btn sm" onClick={() => setEditing(true)}><Icon name="pen" size={14}/>Edit reply</button>
+        <button className="btn sm" onClick={toGmail} disabled={!!busy}><Icon name="mail" size={14}/>{busy === 'gmail' ? 'Saving…' : 'Save to Gmail Drafts'}</button>
+      </div>
+    </>
+  )
+}
+
+function ChangeOrderActions({ email, onExtra, showToast }) {
+  const [busy, setBusy] = useState('')
+  const [link, setLink] = useState('')
+  const { has, go } = usePlan()
+  const act = async (kind) => { setBusy(kind); await onExtra(email.request_id, kind); setBusy('') }
+  const approval = async (send) => {
+    if (!has('client_approval')) { showToast('Client approval links are included with Pro and Studio.', 'error'); go('billing'); return }
+    setBusy(send ? 'send' : 'copy')
+    try {
+      const r = await api.post(`/requests/${email.request_id}/approval-link${send ? '?send=true' : ''}`, {})
+      setLink(r.link)
+      if (send) showToast(`Approval link emailed to ${r.to}. You'll see their answer here.`)
+      else { await navigator.clipboard.writeText(r.link).catch(() => {}); showToast('Approval link copied. Paste it into your reply.') }
+    } catch (e) { showToast(e.message, 'error') } finally { setBusy('') }
+  }
+  return (
+    <div className="change-order">
+      <span className="label">Did the client agree?</span>
+      <p>When they say yes, Skopli adds this to their agreement and fee, and logs it as billable.</p>
+      <div className="actions">
+        <button className="btn money" onClick={() => act('accept')} disabled={!!busy}><Icon name="check" size={14}/>{busy === 'accept' ? 'Adding…' : `Client accepted · ${money(email.est_amount)}`}</button>
+        <button className="btn quiet" onClick={() => act('decline')} disabled={!!busy}>{busy === 'decline' ? 'Saving…' : 'Client declined'}</button>
+      </div>
+      <div className="approval-row">
+        <span>Or let the client decide themselves:</span>
+        <button className="btn sm" onClick={() => approval(true)} disabled={!!busy}>{!has('client_approval') && <span className="lock-badge">🔒</span>}<Icon name="mail" size={14}/>{busy === 'send' ? 'Sending…' : 'Email approval link'}</button>
+        <button className="btn sm quiet" onClick={() => approval(false)} disabled={!!busy}>{!has('client_approval') && <span className="lock-badge">🔒</span>}<Icon name="copy" size={14}/>{busy === 'copy' ? 'Creating…' : 'Copy link'}</button>
+      </div>
+      {link && <div className="clause" style={{ marginTop: 10, overflowWrap: 'anywhere' }}>{link}</div>}
+    </div>
+  )
+}
+
+function CaseFile({ email, escalation, draft, onResolve, onPrice, onExtra, onSaveDraft, onDraftToGmail, showToast }) {
   const caseKeys = useRef(null)
   const [billing, setBilling] = useState(false)
   const [page, setPageState] = useState(0)
@@ -226,12 +306,13 @@ function CaseFile({ email, escalation, draft, onResolve, onPrice, showToast }) {
       <>
         {email.scope_reason && <p className="verdict-reason">{sentence(email.scope_reason)}</p>}
         {email.contract_ref && <div className={`clause ${v}`}>§ {email.contract_ref}</div>}
-        {v === 'out_of_scope' && (email.est_amount
-          ? <div className="price-tag"><strong>{money(email.est_amount)}</strong><span>{email.est_hours ? `${email.est_hours} h estimated` : 'fixed price'}</span></div>
+        {(v === 'out_of_scope' || v === 'accepted') && (email.est_amount
+          ? <div className="price-tag"><strong>{money(email.est_amount)}</strong><span>{v === 'accepted' ? 'agreed with the client' : email.est_hours ? `${email.est_hours} h estimated` : 'fixed price'}</span></div>
           : <PriceForm key={email.request_id} initialHours={email.est_hours} submitLabel="Set price" onSubmit={(p) => onPrice(email.request_id, p)}/>)}
+        {v === 'out_of_scope' && email.est_amount > 0 && <ChangeOrderActions email={email} onExtra={onExtra} showToast={showToast}/>}
       </>
     ) },
-    draft && { id: 'draft', label: 'Draft reply', action: <button className={`btn sm ${copied ? 'copied' : ''}`} onClick={copy}><Icon name={copied ? 'check' : 'copy'} size={14}/>{copied ? 'Copied' : 'Copy'}</button>, body: <div className="letter">{draft.body}</div> },
+    draft && { id: 'draft', label: 'Draft reply', action: <button className={`btn sm ${copied ? 'copied' : ''}`} onClick={copy}><Icon name={copied ? 'check' : 'copy'} size={14}/>{copied ? 'Copied' : 'Copy'}</button>, body: <DraftEditor draft={draft} onSaveDraft={onSaveDraft} onDraftToGmail={onDraftToGmail} showToast={showToast}/> },
     email.body && { id: 'original', label: 'Original email', body: <p className="original">{email.body}</p> },
   ].filter(Boolean)
   const current = Math.min(page, Math.max(0, pages.length - 1))
@@ -364,7 +445,7 @@ function OverviewPage({ user, requests, lists, summary, clients, emailStatus, es
   )
 }
 
-function InboxPage({ filter, setFilter, lists, visible, loading, selected, setSelectedId, escalationFor, drafts, onResolve, onPrice, showToast, runCycle, running, search }) {
+function InboxPage({ filter, setFilter, lists, visible, loading, selected, setSelectedId, escalationFor, drafts, onResolve, onPrice, onExtra, onSaveDraft, onDraftToGmail, showToast, runCycle, running, search }) {
   const paged = usePaged(visible, `${filter}|${search}`)
   return (
     <>
@@ -392,7 +473,7 @@ function InboxPage({ filter, setFilter, lists, visible, loading, selected, setSe
           email={selected}
           escalation={selected && escalationFor(selected.request_id)}
           draft={selected && drafts.find((d) => d.request_id === selected.request_id)}
-          onResolve={onResolve} onPrice={onPrice} showToast={showToast}
+          onResolve={onResolve} onPrice={onPrice} onExtra={onExtra} onSaveDraft={onSaveDraft} onDraftToGmail={onDraftToGmail} showToast={showToast}
         />
       </div>
     </>
@@ -401,9 +482,56 @@ function InboxPage({ filter, setFilter, lists, visible, loading, selected, setSe
 
 const EMPTY_CLIENT = { name: '', contact_emails: '', pricing_model: 'fixed', hourly_rate: 0, project_fee: 0, revisions_included: 0, revisions_used: 0, deliverables: '', exclusions: '', notes: '' }
 
-function ClientEditor({ client, onSave, onCancel, onDelete }) {
+function ContractUpload({ onFilled }) {
+  const { has } = usePlan()
+  if (!has('contract_upload')) return <LockedNote feature="contract_upload">Upload a contract and let AI fill in the agreement. Included with Pro and Studio.</LockedNote>
+  return <ContractUploadInner onFilled={onFilled}/>
+}
+
+function ContractUploadInner({ onFilled }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [dragging, setDragging] = useState(false)
+  const input = useRef(null)
+  const read = async (file) => {
+    if (!file) return
+    setBusy(true); setError('')
+    const body = new FormData()
+    body.append('file', file)
+    try {
+      const r = await fetch(`${API}/clients/extract`, { method: 'POST', credentials: 'include', body })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Couldn’t read that file.')
+      onFilled(data, file.name)
+    } catch (e) { setError(e.message === 'Failed to fetch' ? 'Cannot reach Skopli right now.' : e.message) }
+    finally { setBusy(false); if (input.current) input.current.value = '' }
+  }
+  return (
+    <div className={`contract-drop ${dragging ? 'dragging' : ''}`}
+      onDragOver={(e) => { e.preventDefault(); setDragging(true) }} onDragLeave={() => setDragging(false)}
+      onDrop={(e) => { e.preventDefault(); setDragging(false); read(e.dataTransfer.files?.[0]) }}>
+      <div>
+        <strong>{busy ? 'Reading your contract…' : 'Have the contract or proposal? Let Skopli fill this in.'}</strong>
+        <span>{busy ? 'This takes a few seconds.' : 'Drop a PDF here or choose a file. You’ll review everything before saving.'}</span>
+        {error && <span className="contract-error">{error}</span>}
+      </div>
+      <button type="button" className="btn" onClick={() => input.current?.click()} disabled={busy}>
+        <span className={busy ? 'spin' : ''} style={{ display: 'grid' }}><Icon name={busy ? 'refresh' : 'plus'} size={14}/></span>{busy ? 'Reading…' : 'Upload contract'}
+      </button>
+      <input ref={input} type="file" accept=".pdf,.txt,application/pdf,text/plain" hidden onChange={(e) => read(e.target.files?.[0])}/>
+    </div>
+  )
+}
+
+function ClientEditor({ client, onSave, onCancel, onDelete, showToast }) {
   const [form, setForm] = useState({ ...EMPTY_CLIENT, ...client })
   const [saving, setSaving] = useState(false)
+  const fillFromContract = (data, filename) => {
+    // Keep anything already typed in; fill the rest from the contract.
+    const untouched = (k, v) => v === '' || v === 0 || v === null || v === undefined || (k === 'pricing_model' && !client?.client_id && v === 'fixed')
+    setForm((f) => Object.fromEntries(Object.entries({ ...f }).map(([k, v]) => [k, untouched(k, v) && data[k] !== undefined && data[k] !== '' ? data[k] : v])))
+    showToast(`Filled in from ${filename}. Check everything, then save.`)
+  }
   const set = (field) => (e) => setForm((f) => ({ ...f, [field]: e.target.type === 'number' ? Number(e.target.value) : e.target.value }))
   const submit = async (e) => {
     e.preventDefault()
@@ -412,6 +540,7 @@ function ClientEditor({ client, onSave, onCancel, onDelete }) {
   }
   return (
     <form onSubmit={submit} className="grid-2">
+      <div className="span-2"><ContractUpload onFilled={fillFromContract}/></div>
       <section className="card">
         <div className="card-head"><div><h2>Client details</h2><p>How Skopli recognises them, and how you bill.</p></div></div>
         <div className="card-body stack">
@@ -471,7 +600,7 @@ function ClientsPage({ clients, summary, reload, showToast, billing, go }) {
           : <button className="btn primary" onClick={() => setEditing({})}><Icon name="plus"/>Add client</button>)}
       </div>
 
-      {editing && <ClientEditor client={editing} onSave={save} onCancel={() => setEditing(null)} onDelete={remove}/>}
+      {editing && <ClientEditor client={editing} onSave={save} onCancel={() => setEditing(null)} onDelete={remove} showToast={showToast}/>}
 
       {!editing && clients.length === 0 && (
         <section className="card"><div className="empty">
@@ -524,6 +653,135 @@ function UsageBar({ label, used, limit }) {
   )
 }
 const longDate = (iso) => iso ? new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' }) : ''
+
+const INVOICE_STATUS = { draft: 'Draft', sent: 'Sent', paid: 'Paid', void: 'Void' }
+
+function InvoiceView({ invoice, from, clientEmails, onClose }) {
+  const print = () => { document.body.classList.add('printing'); window.print(); setTimeout(() => document.body.classList.remove('printing'), 500) }
+  return (
+    <div className="invoice-overlay" onClick={onClose}>
+      <div className="invoice-wrap" onClick={(e) => e.stopPropagation()}>
+        <div className="invoice-tools">
+          <button className="btn primary" onClick={print}><Icon name="copy" size={14}/>Print / Save as PDF</button>
+          <button className="btn quiet" onClick={onClose}>Close</button>
+        </div>
+        <article className="invoice-print">
+          <header>
+            <div><h2>Invoice</h2><span className="mono">{invoice.number}</span></div>
+            <span className={`inv-status s-${invoice.status}`}>{INVOICE_STATUS[invoice.status]}</span>
+          </header>
+          <div className="invoice-parties">
+            <div><span className="label">From</span><strong>{from?.name}</strong><span>{from?.email}</span></div>
+            <div><span className="label">Bill to</span><strong>{invoice.client_name}</strong><span>{clientEmails}</span></div>
+            <div><span className="label">Issued</span><strong>{longDate(invoice.created_at)}</strong><span className="label" style={{ marginTop: 8 }}>Due</span><strong>{longDate(invoice.due_date)}</strong></div>
+          </div>
+          <table>
+            <thead><tr><th>Description</th><th>Hours</th><th>Rate</th><th>Amount</th></tr></thead>
+            <tbody>
+              {invoice.items.map((i) => (
+                <tr key={i.entry_id}><td>{i.description}{i.date && <small>{shortDate(i.date)}</small>}</td><td>{i.hours ? i.hours : '—'}</td><td>{i.rate ? money(i.rate) : 'Fixed'}</td><td>{money(i.amount)}</td></tr>
+              ))}
+            </tbody>
+            <tfoot><tr><td colSpan="3">Total due</td><td>{money(invoice.total_amount)}</td></tr></tfoot>
+          </table>
+          {invoice.notes && <p className="invoice-notes">{invoice.notes}</p>}
+          <footer>Please pay within 14 days. Thank you for your business.</footer>
+        </article>
+      </div>
+    </div>
+  )
+}
+
+function InvoicesPage({ showToast }) {
+  const { has, go } = usePlan()
+  const [data, setData] = useState(null)
+  const [sending, setSending] = useState('')
+  const sendInvoice = async (inv) => {
+    if (!has('invoice_email')) { showToast('Emailing invoices is included with Pro and Studio.', 'error'); go('billing'); return }
+    const to = window.prompt(`Send ${inv.number} to which email? Leave as is to use the client's address on file.`, '')
+    if (to === null) return
+    setSending(inv.invoice_id)
+    try { const r = await api.post(`/invoices/${inv.invoice_id}/send`, { to: to.trim() || null }); showToast(`${inv.number} sent to ${r.to}.`); load() }
+    catch (e) { showToast(e.message, 'error') } finally { setSending('') }
+  }
+  const [viewing, setViewing] = useState(null)
+  const [busy, setBusy] = useState('')
+  const load = useCallback(() => api.get('/invoices').then(setData).catch((e) => showToast(e.message, 'error')), [showToast])
+  useEffect(() => { load() }, [load])
+
+  const create = async (client) => {
+    setBusy(client)
+    try { const inv = await api.post('/invoices', { client_name: client }); showToast(`${inv.number} created for ${client}.`); await load(); setViewing(inv) }
+    catch (e) { showToast(e.message, 'error') } finally { setBusy('') }
+  }
+  const status = async (inv, next) => {
+    if (next === 'void' && !window.confirm(`Void ${inv.number}? Its work becomes available to invoice again.`)) return
+    try { await api.post(`/invoices/${inv.invoice_id}/status`, { status: next }); showToast(`${inv.number} marked ${INVOICE_STATUS[next].toLowerCase()}.`); load() }
+    catch (e) { showToast(e.message, 'error') }
+  }
+  const emailsFor = (name) => data?.unbilled.find((g) => g.client_name === name)?.contact_emails || ''
+
+  return (
+    <>
+      <div className="page-title"><div><h1>Invoices</h1><p>Turn accepted change orders and logged hours into invoices.</p></div></div>
+      {!data ? <div className="card"><div className="skel"><i style={{ width: '40%' }}/><i style={{ width: '70%' }}/></div></div> : <>
+        <section className="kpis kpis-3">
+          <div className="card kpi hero"><span className="kpi-top"><span className="label">Ready to invoice</span><Icon name="dollar"/></span><strong><CountUp value={data.summary.unbilled_total} format={money}/></strong><small>{plural(data.unbilled.length, 'client')}</small></div>
+          <div className="card kpi"><span className="kpi-top"><span className="label">Outstanding</span><Icon name="mail"/></span><strong><CountUp value={data.summary.outstanding_total} format={money}/></strong><small>draft or sent, not paid yet</small></div>
+          <div className="card kpi"><span className="kpi-top"><span className="label">Paid</span><Icon name="check"/></span><strong><CountUp value={data.summary.paid_total} format={money}/></strong><small>all time</small></div>
+        </section>
+
+        <section className="card">
+          <div className="card-head"><div><h2>Ready to invoice</h2><p>Billable work that isn't on an invoice yet.</p></div></div>
+          {data.unbilled.length === 0
+            ? <div className="mini-empty">Nothing to invoice yet. Accept a change order in the Inbox, or log billable hours, and it appears here.</div>
+            : data.unbilled.map((g) => (
+              <div key={g.client_name} className="unbilled-row">
+                <Avatar name={g.client_name} square/>
+                <div className="unbilled-main">
+                  <strong>{g.client_name}</strong>
+                  <ul>{g.items.slice(0, 4).map((i) => <li key={i.entry_id}><span>{i.description}</span><b className="mono">{money(i.amount)}</b></li>)}{g.items.length > 4 && <li className="muted">+{g.items.length - 4} more</li>}</ul>
+                </div>
+                <div className="unbilled-total"><span className="amount billable">{money(g.total)}</span>
+                  <button className="btn primary sm" onClick={() => create(g.client_name)} disabled={!!busy}>{busy === g.client_name ? 'Creating…' : 'Create invoice'}</button>
+                </div>
+              </div>
+            ))}
+        </section>
+
+        <section className="card">
+          <div className="card-head"><div><h2>All invoices</h2><p>Mark them sent and paid as you go.</p></div></div>
+          {data.invoices.length === 0
+            ? <div className="mini-empty">No invoices yet.</div>
+            : <table className="table">
+                <thead><tr><th className="label">Invoice</th><th className="label">Client</th><th className="label">Due</th><th className="label">Status</th><th className="label">Amount</th></tr></thead>
+                <tbody>
+                  {data.invoices.map((inv) => (
+                    <tr key={inv.invoice_id} className={inv.status === 'void' ? 'muted-row' : ''}>
+                      <td><button className="link-btn mono" onClick={() => setViewing(inv)}>{inv.number}</button><div className="muted" style={{ fontSize: 12 }}>{shortDate(inv.created_at)}</div></td>
+                      <td>{inv.client_name}</td>
+                      <td>{inv.status === 'paid' ? <span className="muted">Paid {shortDate(inv.paid_at)}</span> : shortDate(inv.due_date)}</td>
+                      <td><span className={`inv-status s-${inv.status}`}>{INVOICE_STATUS[inv.status]}</span></td>
+                      <td>
+                        <div className="amount">{money(inv.total_amount)}</div>
+                        <div className="inv-actions">
+                          <button className="btn sm quiet" onClick={() => setViewing(inv)}>View</button>
+                          {(inv.status === 'draft' || inv.status === 'sent') && <button className="btn sm" onClick={() => sendInvoice(inv)} disabled={sending === inv.invoice_id}>{!has('invoice_email') && <span className="lock-badge">🔒</span>}<Icon name="mail" size={14}/>{sending === inv.invoice_id ? 'Sending…' : 'Email to client'}</button>}
+                          {inv.status === 'draft' && <button className="btn sm quiet" onClick={() => status(inv, 'sent')}>Mark sent</button>}
+                          {(inv.status === 'draft' || inv.status === 'sent') && <button className="btn sm money" onClick={() => status(inv, 'paid')}>Mark paid</button>}
+                          {inv.status !== 'void' && inv.status !== 'paid' && <button className="btn sm danger" onClick={() => status(inv, 'void')}>Void</button>}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>}
+        </section>
+      </>}
+      {viewing && <InvoiceView invoice={viewing} from={data?.from} clientEmails={emailsFor(viewing.client_name)} onClose={() => setViewing(null)}/>}
+    </>
+  )
+}
 
 function BillingPage({ summary, billing, showToast }) {
   const [busy, setBusy] = useState('')
@@ -687,6 +945,42 @@ function MailboxCard({ emailStatus, setEmailStatus, showToast }) {
   )
 }
 
+function DigestCard({ billing, setBilling, showToast }) {
+  const ent = billing?.entitlements
+  const [busy, setBusy] = useState('')
+  if (!ent) return null
+  const toggle = async () => {
+    setBusy('toggle')
+    try { const next = await api.post('/settings/weekly-digest', { enabled: !ent.weekly_digest_setting }); setBilling((b) => ({ ...b, entitlements: next })); showToast(next.weekly_digest ? 'Weekly summary is on.' : 'Weekly summary is off.') }
+    catch (e) { showToast(e.message, 'error') } finally { setBusy('') }
+  }
+  const sendNow = async () => {
+    setBusy('send')
+    try { const r = await api.post('/digest/send-now', {}); showToast(`Sent to ${r.to}. Check your inbox (and spam).`) }
+    catch (e) { showToast(e.message, 'error') } finally { setBusy('') }
+  }
+  if (!ent.features.includes('weekly_digest')) {
+    return (
+      <section className="card">
+        <div className="card-head"><div><h2>Weekly summary</h2><p>Every Monday: extra work caught, money recovered, and what's waiting on you.</p></div></div>
+        <div className="card-body"><LockedNote feature="weekly_digest">The weekly summary email is included with Pro and Studio.</LockedNote></div>
+      </section>
+    )
+  }
+  return (
+    <section className="card">
+      <div className="card-head"><div><h2>Weekly summary</h2><p>Every Monday: extra work caught, money recovered, and what's waiting on you.</p></div></div>
+      <div className="card-body stack">
+        <label className="switch-row">
+          <span><b>{ent.weekly_digest ? 'On' : 'Off'}</b><small>{ent.last_digest_at ? `Last sent ${new Date(ent.last_digest_at).toLocaleDateString()}` : 'Sent by email to the address you signed in with.'}</small></span>
+          <button type="button" role="switch" aria-checked={ent.weekly_digest} className={`switch ${ent.weekly_digest ? 'on' : ''}`} onClick={toggle} disabled={!!busy}><i/></button>
+        </label>
+        <div className="actions"><button className="btn" onClick={sendNow} disabled={!!busy}><Icon name="mail" size={14}/>{busy === 'send' ? 'Sending…' : 'Send me one now'}</button></div>
+      </div>
+    </section>
+  )
+}
+
 function AutoCheckCard({ billing, setBilling, showToast, go }) {
   const ent = billing?.entitlements
   const [busy, setBusy] = useState(false)
@@ -742,6 +1036,7 @@ function SettingsPage({ emailStatus, setEmailStatus, showToast, onCleared, theme
         <div className="stack">
           <MailboxCard emailStatus={emailStatus} setEmailStatus={setEmailStatus} showToast={showToast}/>
           <AutoCheckCard billing={billing} setBilling={setBilling} showToast={showToast} go={go}/>
+          <DigestCard billing={billing} setBilling={setBilling} showToast={showToast}/>
         </div>
         <div className="stack">
           <section className="card">
@@ -836,7 +1131,7 @@ function AccountMenu({ user, go, signOut }) {
   )
 }
 
-const PAGE_LABEL = { overview: 'Overview', inbox: 'Inbox', clients: 'Clients', billing: 'Plan & billing', settings: 'Settings' }
+const PAGE_LABEL = { overview: 'Overview', inbox: 'Inbox', clients: 'Clients', invoices: 'Invoices', billing: 'Plan & billing', settings: 'Settings' }
 
 export default function App() {
   // Who is signed in. Not signed in (401) goes to the login page.
@@ -1001,6 +1296,21 @@ export default function App() {
     try { await api.post(`/escalations/${id}/resolve`, body); showToast(body.decision === 'billable' ? 'Recorded as a billable extra.' : 'Decision recorded.'); await refreshData() }
     catch (e) { showToast(e.message, 'error') }
   }
+  const extraOutcome = async (id, kind) => {
+    try {
+      const r = await api.post(`/requests/${id}/${kind}`, {})
+      showToast(kind === 'accept' ? `Change order added to ${r.client?.name || 'the agreement'}. Nice work.` : 'Marked as declined.')
+      await refreshData()
+    } catch (e) { showToast(e.message, 'error') }
+  }
+  const saveDraft = async (id, body) => {
+    try { await api.post(`/drafts/${id}`, { body }); showToast('Reply saved.'); await refreshData(); return true }
+    catch (e) { showToast(e.message, 'error'); return false }
+  }
+  const draftToGmail = async (id) => {
+    try { const r = await api.post(`/drafts/${id}/gmail`, {}); showToast(`Saved to Drafts in ${r.address}.`) }
+    catch (e) { showToast(e.message, 'error') }
+  }
   const price = async (id, body) => {
     try { await api.post(`/requests/${id}/price`, body); showToast('Price saved.'); await refreshData() }
     catch (e) { showToast(e.message, 'error') }
@@ -1037,7 +1347,7 @@ export default function App() {
           <div className="plan-card">
             <span className="label">{billing?.plan ? `${planName(billing.plan)} plan` : billing?.entitlements?.tier === 'trial' ? `Pro trial · ${plural(billing.entitlements.trial_days_left, 'day')} left` : billing?.entitlements?.tier === 'none' ? 'Trial ended' : CURRENT_PLAN.name}</span>
             <strong><em><CountUp value={summary?.extras_amount} format={money}/></em> recovered</strong>
-            <p>{billing?.plan ? (billing.cancel_at_period_end ? `Ends ${longDate(billing.current_period_end)}` : `Renews ${longDate(billing.current_period_end)}`) : billing?.entitlements?.tier === 'none' ? 'Choose a plan to keep checking email.' : billing?.entitlements?.tier === 'trial' ? 'Everything in Pro, free.' : CURRENT_PLAN.note}</p>
+            <p>{billing?.plan ? (!billing.current_period_end ? 'Active' : billing.cancel_at_period_end ? `Ends ${longDate(billing.current_period_end)}` : `Renews ${longDate(billing.current_period_end)}`) : billing?.entitlements?.tier === 'none' ? 'Choose a plan to keep checking email.' : billing?.entitlements?.tier === 'trial' ? 'Everything in Pro, free.' : CURRENT_PLAN.note}</p>
             <button className="btn sm" onClick={() => go('billing')}>{billing?.plan ? 'Manage plan' : 'Choose a plan'}</button>
           </div>
           <AccountMenu user={currentUser} go={go} signOut={signOut}/>
@@ -1057,14 +1367,17 @@ export default function App() {
           </div>
         </header>
 
+        <PlanContext.Provider value={{ features: billing?.entitlements?.features || [], loaded: !!billing?.entitlements, go }}>
         <main className="content" key={view}>
           {progress && <CycleProgress progress={progress}/>}
           {view === 'overview' && <OverviewPage billing={billing} user={currentUser} requests={requests} lists={lists} summary={summary} clients={clients} emailStatus={emailStatus} escalationFor={escalationFor} openEmail={openEmail} go={go} runCycle={runCycle} running={running}/>}
-          {view === 'inbox' && <InboxPage filter={filter} setFilter={setFilter} lists={lists} visible={visible} loading={loading} selected={selected} setSelectedId={setSelectedId} escalationFor={escalationFor} drafts={drafts} onResolve={resolve} onPrice={price} showToast={showToast} runCycle={runCycle} running={running} search={search}/>}
+          {view === 'inbox' && <InboxPage filter={filter} setFilter={setFilter} lists={lists} visible={visible} loading={loading} selected={selected} setSelectedId={setSelectedId} escalationFor={escalationFor} drafts={drafts} onResolve={resolve} onPrice={price} onExtra={extraOutcome} onSaveDraft={saveDraft} onDraftToGmail={draftToGmail} showToast={showToast} runCycle={runCycle} running={running} search={search}/>}
           {view === 'clients' && <ClientsPage clients={clients} summary={summary} reload={refreshData} showToast={showToast} billing={billing} go={go}/>}
+          {view === 'invoices' && <InvoicesPage showToast={showToast}/>}
           {view === 'billing' && <BillingPage summary={summary} billing={billing} showToast={showToast}/>}
           {view === 'settings' && <SettingsPage billing={billing} setBilling={setBilling} go={go} emailStatus={emailStatus} setEmailStatus={setEmailStatus} showToast={showToast} onCleared={refreshData} theme={theme} setTheme={setTheme}/>}
         </main>
+        </PlanContext.Provider>
       </div>
 
       {showKeys && (

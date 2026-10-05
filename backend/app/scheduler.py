@@ -47,6 +47,22 @@ def _tick(start_check):
             print(f"[Auto check] {uid}: {e}", flush=True)
 
 
+def _digest_tick():
+    from app import billing, digest, entitlements
+    conn = get_connection()
+    users = [r["user_id"] for r in conn.execute("SELECT user_id FROM users").fetchall()]
+    conn.close()
+    for uid in users:
+        try:
+            ent = entitlements.for_user(uid)
+            if ent["weekly_digest"] and digest.due(ent["last_digest_at"]):
+                billing._save(uid, last_digest_at=datetime.now(timezone.utc).isoformat())  # mark first: never send twice
+                digest.send(uid)
+                print(f"[Weekly summary] Sent to {uid}", flush=True)
+        except Exception as e:
+            print(f"[Weekly summary] {uid}: {e}", flush=True)
+
+
 def start(start_check):
     """Start the background loop once. `start_check(user_id, source)` returns True if a check began."""
     global _started
@@ -58,6 +74,8 @@ def start(start_check):
         time.sleep(FIRST_RUN_DELAY_SECONDS)
         while True:
             _tick(start_check)
+            if datetime.now(timezone.utc).weekday() == 0:
+                _digest_tick()
             time.sleep(60)
 
     threading.Thread(target=loop, daemon=True, name="auto-checks").start()

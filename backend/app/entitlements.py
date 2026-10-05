@@ -25,6 +25,25 @@ LIMITS: Dict[str, Dict[str, Any]] = {
 }
 PAID_ACTIVE = ("active", "trialing", "past_due")
 
+# Features beyond the basics (scope checks, drafts, change orders, invoices), by plan.
+PRO_FEATURES = {"auto_checks", "contract_upload", "invoice_email", "client_approval", "weekly_digest"}
+FEATURES: Dict[str, set] = {"trial": PRO_FEATURES, "pro": PRO_FEATURES, "studio": PRO_FEATURES, "solo": set(), "none": set()}
+FEATURE_NAMES = {
+    "auto_checks": "Automatic inbox checks", "contract_upload": "Reading contracts with AI",
+    "invoice_email": "Emailing invoices to clients", "client_approval": "Client approval links",
+    "weekly_digest": "The weekly summary email",
+}
+
+
+def require(user_id: str, feature: str):
+    """Raise a 402 with an upgrade message if the account's plan doesn't include this feature."""
+    from fastapi import HTTPException
+    ent = for_user(user_id)
+    if feature not in ent["features"]:
+        plan = "a plan" if ent["tier"] == "none" else "Pro"
+        raise HTTPException(status_code=402, detail=f"{FEATURE_NAMES[feature]}: included with Pro and Studio. Upgrade to {plan} to unlock it.")
+    return ent
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -89,6 +108,10 @@ def for_user(user_id: str) -> Dict[str, Any]:
         "auto_check_enabled": bool(limits["auto_checks"] and (row.get("auto_check") if row.get("auto_check") is not None else 1)),
         "auto_check_setting": bool(row.get("auto_check") if row.get("auto_check") is not None else 1),
         "last_auto_check": row.get("last_auto_check"),
+        "features": sorted(FEATURES[tier]),
+        "weekly_digest": "weekly_digest" in FEATURES[tier] and bool(row.get("weekly_digest") if row.get("weekly_digest") is not None else 1),
+        "weekly_digest_setting": bool(row.get("weekly_digest") if row.get("weekly_digest") is not None else 1),
+        "last_digest_at": row.get("last_digest_at"),
     }
 
 

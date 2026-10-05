@@ -147,3 +147,32 @@
 .a-submit span { display: inline-block; transition: transform .2s ease; }
 .a-submit:hover span { transform: translateX(4px); }
 @media (prefers-reduced-motion: reduce) { .a-page *, .a-page { animation: none !important; transition: none !important; } }
+
+/* ─── Pages clients open from a link (invoice, change-order approval) ─── */
+.pub-page { min-height: 100vh; display: grid; place-content: center; justify-items: center; gap: 18px; padding: 32px 16px; background: var(--bg); color: var(--ink); }
+.pub-card { width: min(560px, 100%); padding: 36px; border-radius: 18px; background: var(--panel); border: 1px solid var(--rule); box-shadow: var(--shadow-lg); display: grid; gap: 14px; }
+.pub-card h1 { font-family: var(--serif); font-weight: 400; font-size: 36px; line-height: 1.05; letter-spacing: -0.02em; }
+.pub-label { font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: .1em; color: var(--ink-3); }
+.pub-clause { padding: 9px 12px; border-left: 3px solid var(--billable); border-radius: 0 6px 6px 0; background: var(--sunk); font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+.pub-price { display: flex; align-items: baseline; gap: 10px; }
+.pub-price strong { font-family: var(--mono); font-size: 40px; font-weight: 500; letter-spacing: -0.04em; color: var(--billable); }
+.pub-price span { color: var(--ink-3); font-size: 13px; }
+.pub-actions { display: grid; gap: 10px; margin-top: 4px; }
+.pub-decline { height: 44px; border-radius: 11px; border: 1px solid var(--rule-2); background: var(--panel); color: var(--ink-2); font-weight: 600; }
+.pub-decline:hover { border-color: var(--ink-3); color: var(--ink); }
+.pub-fine { font-size: 12.5px; color: var(--ink-3); }
+.pub-brand { font-size: 12.5px; color: var(--ink-3); }
+.pub-brand a { font-family: var(--serif); font-style: italic; font-size: 16px; color: var(--ink); text-decoration: none; }
+.pub-brand b { color: var(--billable); font-weight: 400; }
+.pub-inv-head { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+.pub-status { padding: 3px 10px; border-radius: 999px; background: var(--unclear-wash); color: var(--unclear); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pub-status.s-paid { background: var(--inscope-wash); color: var(--inscope); }
+.pub-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.pub-table td { padding: 11px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+.pub-table td small { display: block; color: var(--ink-3); font-size: 12px; }
+.pub-table td:last-child { text-align: right; font-family: var(--mono); white-space: nowrap; padding-left: 12px; }
+.pub-table tfoot td { border-bottom: 0; font-weight: 700; padding-top: 14px; }
+.pub-table tfoot td:last-child { color: var(--billable); font-size: 20px; }
+.pub-notes { padding: 12px 14px; border-radius: 8px; background: var(--panel-2); font-size: 13.5px; color: var(--ink-2); }
+@media print { .pub-page { padding: 0; } .pub-card { box-shadow: none; border: 0; } .pub-actions, .pub-brand { display: none; } }
+@media (max-width: 520px) { .pub-card { padding: 24px 18px; } .pub-card h1 { font-size: 30px; } }
