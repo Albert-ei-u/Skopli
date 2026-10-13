@@ -190,6 +190,7 @@ html { scroll-behavior: smooth; }
   .l-problem { padding: 72px 0; }
 }
 @media (max-width: 720px) {
+  .l-nav-cta { margin-left: auto; }
   .l-links { display: none; position: absolute; top: 68px; left: 0; right: 0; flex-direction: column; gap: 0; background: var(--panel); border: 1px solid var(--rule); border-radius: 12px; box-shadow: var(--shadow-lg); padding: 8px; }
   .l-links.open { display: flex; }
   .l-links a { padding: 12px; }
