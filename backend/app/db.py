@@ -528,9 +528,20 @@ def get_mailbox(user_id: str, with_password: bool = False) -> Optional[Dict[str,
     if not row:
         return None
     box = {"address": row["email_address"], "server": row["imap_server"], "connected_at": str(row["connected_at"])}
+    from app.secrets_box import decrypt
+    try:
+        secret = decrypt(row["secret"])
+    except ValueError:
+        if with_password:
+            raise
+        secret = None  # status pages still work; the next check asks the user to reconnect
+    box["method"] = "google" if secret and secret.startswith("oauth_refresh:") else "app_password"
     if with_password:
-        from app.secrets_box import decrypt
-        box["password"] = decrypt(row["secret"])
+        if box["method"] == "google":
+            from app.oauth import gmail_access_token
+            box["password"] = "oauth2:" + gmail_access_token(secret[len("oauth_refresh:"):])
+        else:
+            box["password"] = secret
     return box
 
 def delete_mailbox(user_id: str):

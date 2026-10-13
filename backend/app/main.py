@@ -32,6 +32,8 @@ from app import contract_extract
 from app import invoicing
 from app import digest
 from app import sharing
+from app import demo
+from app import activity
 from app.live_clients.email_client import get_credentials, test_email_connection
 
 app = FastAPI(title="Skopli Agent API")
@@ -63,6 +65,7 @@ def on_startup():
     billing.init_billing_table()
     invoicing.init_invoice_table()
     sharing.init_links_table()
+    activity.init_activity_table()
     scheduler.start(start_check)
 
 app.add_middleware(
@@ -85,10 +88,19 @@ async def security_headers(request: Request, call_next):
     return response
 
 # ── Authentication Endpoints ─────────────────────────────────
+def send_welcome(user: Dict[str, Any]):
+    def _send():
+        from app import emails
+        from app.password_reset import _send_email
+        subject, text, html = emails.welcome(user.get("name", ""))
+        _send_email(user["email"], subject, text, html=html)
+    threading.Thread(target=_send, daemon=True).start()
+
 @app.post("/auth/signup", response_model=AuthResponse)
 def signup(req: UserSignup, response: Response):
     try:
         user, token = signup_user(req.email, req.password, req.name)
+        send_welcome(user)
         response.set_cookie("skopli_session", token, max_age=SESSION_MAX_AGE, httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/")
         return {"user": user}
     except ValueError as e:
@@ -158,16 +170,31 @@ def oauth_start(provider: str):
     response.set_cookie(OAUTH_STATE_COOKIE, state, max_age=600, httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/auth/oauth")
     return response
 
+@app.get("/email/connect/google/start")
+def gmail_connect_start(user: Dict[str, Any] = Depends(get_current_user)):
+    """Send the signed-in user to Google to allow Skopli to read their Gmail (no app password)."""
+    if not oauth.configured()["google"]:
+        return RedirectResponse(f"{oauth.FRONTEND_URL}/app?gmail=unavailable#settings", status_code=303)
+    state = f"gmail:{oauth.secrets.token_urlsafe(24)}"
+    response = RedirectResponse(oauth.gmail_authorize_url(state, user.get("email", "")), status_code=303)
+    response.set_cookie(OAUTH_STATE_COOKIE, state, max_age=600, httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/auth/oauth")
+    return response
+
 @app.get("/auth/oauth/{provider}/callback")
 def oauth_callback(provider: str, code: Optional[str] = None, state: Optional[str] = None, error: Optional[str] = None,
-                   expected_state: Optional[str] = Cookie(None, alias=OAUTH_STATE_COOKIE)):
+                   expected_state: Optional[str] = Cookie(None, alias=OAUTH_STATE_COOKIE),
+                   session_token: Optional[str] = Cookie(None, alias="skopli_session")):
     if provider not in oauth.PROVIDERS:
         raise HTTPException(status_code=404, detail="Unknown sign-in provider.")
     if error:
+        if state and state.startswith("gmail:"):
+            return RedirectResponse(f"{oauth.FRONTEND_URL}/app?gmail=cancelled#settings", status_code=303)
         return _login_redirect("Sign-in was cancelled.")
     # The state must match the one we set, so a link from someone else can't sign you in to their account.
     if not code or not state or not expected_state or not oauth.secrets.compare_digest(state, expected_state):
         return _login_redirect("Sign-in expired. Please try again.")
+    if state.startswith("gmail:"):
+        return _finish_gmail(code, session_token)
     try:
         user, token = oauth.finish_sign_in(provider, code)
     except oauth.OAuthError as e:
@@ -182,6 +209,22 @@ def oauth_callback(provider: str, code: Optional[str] = None, state: Optional[st
     response.delete_cookie(OAUTH_STATE_COOKIE, path="/auth/oauth")
     return response
 
+def _finish_gmail(code: str, session_token: Optional[str]):
+    """Google sent the user back after allowing inbox access: store the grant for their account."""
+    back = lambda outcome: RedirectResponse(f"{oauth.FRONTEND_URL}/app?gmail={outcome}#settings", status_code=303)
+    user = get_user_by_token(session_token) if session_token else None
+    if not user:
+        return _login_redirect("Please sign in again, then connect your Gmail.")
+    try:
+        address, refresh_token = oauth.finish_gmail_connect(code)
+    except oauth.OAuthError as e:
+        print(f"[Gmail connect] {e}", flush=True)
+        return back("denied")
+    save_mailbox(user["user_id"], address, "oauth_refresh:" + refresh_token, "imap.gmail.com")
+    response = back("connected")
+    response.delete_cookie(OAUTH_STATE_COOKIE, path="/auth/oauth")
+    return response
+
 @app.get("/auth/me", response_model=UserResponse)
 def get_me(user: Dict[str, Any] = Depends(get_current_user)):
     return user
@@ -191,14 +234,15 @@ _cycle_locks: Dict[str, threading.Lock] = {}
 # Live progress of each user's check, read by the app while it runs.
 _cycle_progress: Dict[str, Dict[str, Any]] = {}
 
-def _cycle_worker(user_id: str, lock: threading.Lock):
+def _cycle_worker(user_id: str, lock: threading.Lock, scan_days: Optional[int] = None):
     progress = _cycle_progress[user_id]
     def report(**fields):
         progress.update(fields)
     context_token = set_current_user(user_id)
     try:
         stats = {}
-        actions = process_cycle(user_id=user_id, stats=stats, progress=report)
+        actions = process_cycle(user_id=user_id, stats=stats, progress=report, scan_days=scan_days)
+        activity.record_check(user_id, actions, load_state(user_id)["requests"], scan=bool(scan_days))
         report(stage="done", message="Done", result={"actions_taken": actions, "skipped": stats})
     except Exception as e:
         print(f"[Cycle Error] {e}")
@@ -213,7 +257,7 @@ def _cycle_worker(user_id: str, lock: threading.Lock):
 def cycle_status(user: Dict[str, Any] = Depends(get_current_user)):
     return _cycle_progress.get(user["user_id"]) or {"running": False, "stage": "idle"}
 
-def start_check(uid: str, source: str = "manual") -> bool:
+def start_check(uid: str, source: str = "manual", scan_days: Optional[int] = None) -> bool:
     """Start a background check for this account. False if one is already running.
     Used by the "Check inbox" button and by the automatic checker."""
     # State is saved by rewriting the user's rows, so two overlapping cycles would overwrite each other.
@@ -222,8 +266,24 @@ def start_check(uid: str, source: str = "manual") -> bool:
         return False
     _cycle_progress[uid] = {"running": True, "stage": "connecting", "message": "Connecting to your inbox", "started_at": time.time(),
                             "total": 0, "done": 0, "current": None, "skipped": {}, "result": None, "error": None, "source": source}
-    threading.Thread(target=_cycle_worker, args=(uid, lock), daemon=True).start()
+    threading.Thread(target=_cycle_worker, args=(uid, lock, scan_days), daemon=True).start()
     return True
+
+@app.post("/cycles/scan")
+def scan_history(days: int = 60, user: Dict[str, Any] = Depends(get_current_user)):
+    """Check client email from the past `days` days (read or unread) to find extra work already requested."""
+    uid = user["user_id"]
+    blocked = entitlements.check_blocked_reason(entitlements.for_user(uid))
+    if blocked:
+        raise HTTPException(status_code=402, detail=blocked)
+    if not get_mailbox(uid):
+        raise HTTPException(status_code=400, detail="Connect your inbox first.")
+    if not list_clients(uid):
+        raise HTTPException(status_code=400, detail="Add a client first, so Skopli knows whose emails to look for.")
+    if not start_check(uid, source="scan", scan_days=max(7, min(days, 90))):
+        raise HTTPException(status_code=409, detail="A check is already running.")
+    billing._save(uid, last_scan_at=datetime.utcnow().isoformat())
+    return {"status": "started"}
 
 @app.post("/cycles/run")
 def run_cycle(user: Dict[str, Any] = Depends(get_current_user)):
@@ -558,8 +618,10 @@ def send_invoice(invoice_id: str, req: SendToClient, user: Dict[str, Any] = Depe
              *[f"  - {i['description']}: ${i['amount']:,.2f}" for i in invoice["items"]], "",
              f"View or print the invoice: {link}", "", "Thank you,", sender]
     from app.password_reset import _send_email
+    from app import emails
     if not _send_email(to, f"Invoice {invoice['number']} from {sender}", "\n".join(l for l in lines if l is not None),
-                       reply_to=user.get("email", ""), sender_name=f"{sender} via Skopli"):
+                       reply_to=user.get("email", ""), sender_name=f"{sender} via Skopli",
+                       html=emails.invoice(sender, invoice, link, req.message.strip())):
         raise HTTPException(status_code=502, detail="Couldn't send the email. Try again in a moment.")
     if invoice["status"] == "draft":
         invoicing.set_status(uid, invoice_id, "sent")
@@ -586,7 +648,9 @@ def approval_link(request_id: str, req: Optional[SendToClient] = None, send: boo
     body = "\n".join([f"Hi,", "", f"About your request \u201c{request.get('summary')}\u201d: this is outside what we agreed, so I'd do it as an add-on for ${request['est_amount']:,.0f}.",
                      "", f"Approve or decline here (takes a few seconds): {link}", "", "Thanks,", sender])
     from app.password_reset import _send_email
-    if not _send_email(to, f"Approve extra work: {request.get('summary')}", body, reply_to=user.get("email", ""), sender_name=f"{sender} via Skopli"):
+    from app import emails
+    if not _send_email(to, f"Approve extra work: {request.get('summary')}", body, reply_to=user.get("email", ""), sender_name=f"{sender} via Skopli",
+                       html=emails.approval(sender, request, link)):
         raise HTTPException(status_code=502, detail="Couldn't send the email. Try again in a moment.")
     return {"link": link, "sent": True, "to": to}
 
@@ -642,9 +706,11 @@ def public_answer(token: str, req: PublicAnswer):
         try:
             if req.answer == "approve":
                 _accept_extra(uid, link["ref_id"], how="client")
+                activity.log(uid, "approved", f"{request['client_name']} approved ${request.get('est_amount') or 0:,.0f} of extra work", request.get("summary", ""), link["ref_id"])
             else:
                 request.update({"scope_verdict": "declined", "status": "resolved", "scope_reason": "The client declined this extra via your approval link."})
                 save_state(state, uid)
+                activity.log(uid, "declined", f"{request['client_name']} declined the extra work", request.get("summary", ""), link["ref_id"])
         finally:
             reset_current_user(token_ctx)
     return {"answer": req.answer}
@@ -667,6 +733,72 @@ def send_digest_now(user: Dict[str, Any] = Depends(get_current_user)):
         raise HTTPException(status_code=502, detail="Couldn't send the email. Check the email settings on the server.")
     return {"sent": True, "to": user.get("email")}
 
+# ── "Try it now" on the homepage (no account) ───────────────
+class DemoCheck(BaseModel):
+    email: str
+    agreement: str
+    rate: float = 0
+
+@app.post("/demo/check")
+def demo_check(req: DemoCheck, request: Request):
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "?")).split(",")[0].strip()
+    if not demo.allow(ip):
+        raise HTTPException(status_code=429, detail="You've tried the demo a few times. Create a free account to keep going.")
+    try:
+        return demo.check(req.email, req.agreement, req.rate)
+    except demo.DemoError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+# ── Delete my account ───────────────────────────────────────
+class DeleteAccount(BaseModel):
+    confirm: str
+
+ACCOUNT_TABLES = ("requests", "escalations", "drafts", "deliverables", "clients", "seen_emails", "mailbox_memory",
+                  "mailboxes", "invoices", "share_links", "subscriptions", "activity")
+
+@app.post("/account/delete")
+def delete_account(req: DeleteAccount, response: Response, user: Dict[str, Any] = Depends(get_current_user)):
+    """Permanently delete the account and everything Skopli stored for it. Cancels any paid plan first."""
+    if req.confirm.strip().upper() != "DELETE":
+        raise HTTPException(status_code=400, detail='Type DELETE to confirm.')
+    uid = user["user_id"]
+    sub = billing.get_subscription(uid) or {}
+    if sub.get("subscription_id") and sub.get("status") in ("active", "trialing", "past_due") and os.getenv("STRIPE_SECRET_KEY"):
+        try:
+            billing.stripe.Subscription.cancel(sub["subscription_id"], api_key=os.getenv("STRIPE_SECRET_KEY"))
+        except Exception as e:
+            print(f"[Account] Could not cancel Stripe subscription for {uid}: {e}", flush=True)
+            raise HTTPException(status_code=502, detail="Couldn't cancel your subscription with Stripe. Please try again, or cancel it in Manage billing first.")
+    from app.db import get_connection
+    conn = get_connection()
+    for table in ("escalations", "drafts", "deliverables"):  # rows that point at requests go first
+        conn.execute(f"DELETE FROM {table} WHERE owner_user_id = ?", (uid,))
+    for table in ACCOUNT_TABLES:
+        conn.execute(f"DELETE FROM {table} WHERE owner_user_id = ?", (uid,))
+    conn.execute("DELETE FROM password_resets WHERE user_id = ?", (uid,))
+    conn.execute("DELETE FROM tokens WHERE user_id = ?", (uid,))
+    conn.execute("DELETE FROM users WHERE user_id = ?", (uid,))
+    conn.commit()
+    conn.close()
+    response.delete_cookie("skopli_session", path="/")
+    print(f"[Account] Deleted {uid} and all its data.", flush=True)
+    return {"deleted": True}
+
+# ── Activity feed (the bell) ────────────────────────────────
+@app.get("/notifications")
+def notifications(user: Dict[str, Any] = Depends(get_current_user)):
+    feed = activity.recent(user["user_id"])
+    ent = entitlements.for_user(user["user_id"])
+    if ent["tier"] == "trial" and ent["trial_days_left"] <= 3:  # a live reminder, not stored
+        feed["items"].insert(0, {"event_id": "trial", "kind": "trial", "title": f"Your Pro trial ends in {ent['trial_days_left']} day{'s' if ent['trial_days_left'] != 1 else ''}",
+                                 "detail": "Choose a plan to keep checking client email.", "created_at": datetime.utcnow().isoformat(), "seen": False})
+    return feed
+
+@app.post("/notifications/seen")
+def notifications_seen(user: Dict[str, Any] = Depends(get_current_user)):
+    activity.mark_seen(user["user_id"])
+    return {"ok": True}
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -680,6 +812,8 @@ def email_status(user: Dict[str, Any] = Depends(get_current_user)):
         "address": box["address"] if box else None,
         "server": box["server"] if box else "imap.gmail.com",
         "connected_at": box["connected_at"] if box else None,
+        "method": box["method"] if box else None,
+        "google_available": oauth.configured()["google"],
         "suggested_address": user.get("email"),
     }
 

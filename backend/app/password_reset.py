@@ -50,7 +50,7 @@ def init_reset_table():
     conn.close()
 
 
-def _send_via_brevo(api_key: str, to: str, subject: str, body: str, reply_to: str = "", sender_name: str = "") -> bool:
+def _send_via_brevo(api_key: str, to: str, subject: str, body: str, reply_to: str = "", sender_name: str = "", html: str = "") -> bool:
     """Brevo's HTTP API (port 443), which works on hosts that block SMTP ports, e.g. Render's free plan."""
     name, address = parseaddr(os.getenv("MAIL_FROM", ""))
     if not address:
@@ -62,6 +62,7 @@ def _send_via_brevo(api_key: str, to: str, subject: str, body: str, reply_to: st
             "to": [{"email": to}],
             "subject": subject,
             "textContent": body,
+            **({"htmlContent": html} if html else {}),
             **({"replyTo": {"email": reply_to}} if reply_to else {}),
         })
         if response.status_code >= 300:
@@ -75,11 +76,15 @@ def _send_via_brevo(api_key: str, to: str, subject: str, body: str, reply_to: st
         return False
 
 
-def _send_via_smtp(to: str, subject: str, body: str) -> bool:
+def _send_via_smtp(to: str, subject: str, body: str, html: str = "", reply_to: str = "") -> bool:
     host, user, password = os.getenv("SMTP_HOST", ""), os.getenv("SMTP_USER", ""), os.getenv("SMTP_PASSWORD", "")
     msg = EmailMessage()
     msg["Subject"], msg["From"], msg["To"] = subject, os.getenv("MAIL_FROM", f"Skopli <{user}>"), to
     msg.set_content(body)
+    if html:
+        msg.add_alternative(html, subtype="html")
+    if reply_to:
+        msg["Reply-To"] = reply_to
     try:
         with smtplib.SMTP(host, int(os.getenv("SMTP_PORT", "587")), timeout=15) as smtp:
             smtp.starttls()
@@ -91,13 +96,13 @@ def _send_via_smtp(to: str, subject: str, body: str) -> bool:
         return False
 
 
-def _send_email(to: str, subject: str, body: str, reply_to: str = "", sender_name: str = "") -> bool:
+def _send_email(to: str, subject: str, body: str, reply_to: str = "", sender_name: str = "", html: str = "") -> bool:
     """Send with Brevo's API if BREVO_API_KEY is set, otherwise SMTP; with neither, print it to the log."""
     brevo_key = os.getenv("BREVO_API_KEY", "").strip()
     if brevo_key:
-        return _send_via_brevo(brevo_key, to, subject, body, reply_to, sender_name)
+        return _send_via_brevo(brevo_key, to, subject, body, reply_to, sender_name, html)
     if os.getenv("SMTP_HOST") and os.getenv("SMTP_USER") and os.getenv("SMTP_PASSWORD"):
-        return _send_via_smtp(to, subject, body)
+        return _send_via_smtp(to, subject, body, html, reply_to)
     print(f"[Email] No email service configured (set BREVO_API_KEY). Email to {to}:\n{body}")
     return False
 
@@ -132,12 +137,9 @@ def request_reset(email: str) -> None:
     conn.close()
 
     link = f"{FRONTEND_URL}/reset-password?token={code}"
-    _send_email(email, "Reset your Skopli password", (
-        f"Hi {row['name'] or 'there'},\n\n"
-        f"Someone asked to reset the password for your Skopli account. To choose a new password, open this link:\n\n{link}\n\n"
-        f"The link works once and expires in {RESET_MINUTES} minutes.\n"
-        "If you didn't ask for this, ignore this email; your password won't change.\n\n— Skopli"
-    ))
+    from app import emails
+    subject, text, html = emails.password_reset(row["name"], link, RESET_MINUTES)
+    _send_email(email, subject, text, html=html)
 
 
 def reset_password(code: str, new_password: str) -> Tuple[Dict[str, str], str]:

@@ -112,6 +112,7 @@ def for_user(user_id: str) -> Dict[str, Any]:
         "weekly_digest": "weekly_digest" in FEATURES[tier] and bool(row.get("weekly_digest") if row.get("weekly_digest") is not None else 1),
         "weekly_digest_setting": bool(row.get("weekly_digest") if row.get("weekly_digest") is not None else 1),
         "last_digest_at": row.get("last_digest_at"),
+        "last_scan_at": row.get("last_scan_at"),
     }
 
 

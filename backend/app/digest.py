@@ -85,8 +85,10 @@ def send(user_id: str) -> bool:
     if not account:
         return False
     from app.password_reset import _send_email
-    subject, body = compose(account["name"], build(user_id))
-    return _send_email(account["email"], subject, body)
+    from app import emails
+    data = build(user_id)
+    subject, body = compose(account["name"], data)
+    return _send_email(account["email"], subject, body, html=emails.weekly(account["name"], subject, body, data))
 
 
 def due(last_sent: Optional[str]) -> bool:

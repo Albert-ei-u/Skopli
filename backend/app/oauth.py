@@ -109,4 +109,54 @@ def finish_sign_in(provider: str, code: str) -> Tuple[Dict[str, str], str]:
         salt = secrets.token_hex(16)
         user = {"user_id": f"usr_{secrets.token_hex(8)}", "email": email, "name": name.strip()[:120]}
         insert_user(user["user_id"], email, user["name"], _hash_pwd(secrets.token_urlsafe(32), salt), salt)
+        from app.main import send_welcome
+        send_welcome(user)
     return user, create_token(user["user_id"])
+
+
+# ── Connect Gmail with Google (instead of an app password) ──────────────────
+GMAIL_SCOPE = "https://mail.google.com/ openid email"
+
+
+def gmail_authorize_url(state: str, login_hint: str = "") -> str:
+    p = PROVIDERS["google"]
+    params = {"client_id": p["client_id"], "redirect_uri": redirect_uri("google"), "scope": GMAIL_SCOPE, "state": state,
+              "response_type": "code", "access_type": "offline", "prompt": "consent", "include_granted_scopes": "true"}
+    if login_hint:
+        params["login_hint"] = login_hint
+    return f"{p['authorize_url']}?{urlencode(params)}"
+
+
+def finish_gmail_connect(code: str) -> Tuple[str, str]:
+    """Exchange the code for a long-lived refresh token and the Gmail address it belongs to."""
+    p = PROVIDERS["google"]
+    response = httpx.post(p["token_url"], timeout=15, data={
+        "client_id": p["client_id"], "client_secret": p["client_secret"], "code": code,
+        "redirect_uri": redirect_uri("google"), "grant_type": "authorization_code"})
+    tokens = response.json() if response.status_code == 200 else {}
+    if not tokens.get("refresh_token") or not tokens.get("access_token"):
+        raise OAuthError("Google didn't grant inbox access. Please try again and allow Skopli to read your email.")
+    if "mail.google.com" not in tokens.get("scope", ""):
+        raise OAuthError("Skopli needs permission to read your Gmail. Please try again and tick the Gmail box.")
+    email, _ = _google_profile(tokens["access_token"])
+    return email.lower(), tokens["refresh_token"]
+
+
+_access_cache: Dict[str, Tuple[str, float]] = {}
+
+
+def gmail_access_token(refresh_token: str) -> str:
+    """A fresh access token for IMAP (cached until shortly before it expires)."""
+    import time
+    cached = _access_cache.get(refresh_token)
+    if cached and cached[1] > time.time() + 60:
+        return cached[0]
+    p = PROVIDERS["google"]
+    response = httpx.post(p["token_url"], timeout=15, data={
+        "client_id": p["client_id"], "client_secret": p["client_secret"],
+        "refresh_token": refresh_token, "grant_type": "refresh_token"})
+    data = response.json() if response.status_code == 200 else {}
+    if not data.get("access_token"):
+        raise OAuthError("Google access to this inbox was removed. Reconnect it in Settings.")
+    _access_cache[refresh_token] = (data["access_token"], time.time() + int(data.get("expires_in", 3600)))
+    return data["access_token"]

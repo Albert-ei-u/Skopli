@@ -63,7 +63,7 @@ def init_billing_table():
     conn.commit()
     from app.db import _add_column
     for col, coltype in (("trial_ends_at", "TEXT"), ("auto_check", "INTEGER"), ("last_auto_check", "TEXT"),
-                         ("weekly_digest", "INTEGER"), ("last_digest_at", "TEXT")):
+                         ("weekly_digest", "INTEGER"), ("last_digest_at", "TEXT"), ("last_scan_at", "TEXT")):
         _add_column(conn, "subscriptions", col, coltype)
     conn.commit()
     conn.close()
@@ -80,7 +80,7 @@ def _save(user_id: str, **fields):
     current = get_subscription(user_id) or {}
     merged = {**current, **fields, "owner_user_id": user_id}
     cols = ["owner_user_id", "customer_id", "subscription_id", "plan", "status", "current_period_end", "cancel_at_period_end",
-            "trial_ends_at", "auto_check", "last_auto_check", "weekly_digest", "last_digest_at"]
+            "trial_ends_at", "auto_check", "last_auto_check", "weekly_digest", "last_digest_at", "last_scan_at"]
     conn = get_connection()
     conn.execute("DELETE FROM subscriptions WHERE owner_user_id = ?", (user_id,))
     conn.execute(f"INSERT INTO subscriptions ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
@@ -104,6 +104,7 @@ def _plain(obj) -> Dict[str, Any]:
 def _sync_subscription(sub, user_id: Optional[str] = None):
     """Store a Stripe subscription's state for its user."""
     sub = _plain(sub)
+    before = (get_subscription(user_id) or {}).get("status") if user_id else None
     user_id = user_id or (sub.get("metadata") or {}).get("user_id") or _user_for_customer(sub["customer"])
     if not user_id:
         print(f"[Billing] Subscription {sub['id']} has no matching Skopli user; ignored.")
@@ -117,6 +118,9 @@ def _sync_subscription(sub, user_id: Optional[str] = None):
           status=sub["status"],
           current_period_end=datetime.fromtimestamp(period_end, tz=timezone.utc).isoformat() if period_end else None,
           cancel_at_period_end=1 if sub.get("cancel_at_period_end") else 0)
+    if sub["status"] == "past_due" and before != "past_due":
+        from app import activity
+        activity.log(user_id, "payment", "Your last payment didn't go through", "Update your card in Plan & billing to keep your plan.")
 
 
 def status_for(user_id: str) -> Dict[str, Any]:

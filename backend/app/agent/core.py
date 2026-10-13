@@ -316,7 +316,8 @@ def categorize_request_type(email: Dict) -> RequestType:
     return RequestType.new_task
 
 
-def process_cycle(email_address: str = None, app_password: str = None, user_id: str = None, stats: Optional[Dict] = None, progress=None):
+def process_cycle(email_address: str = None, app_password: str = None, user_id: str = None, stats: Optional[Dict] = None, progress=None,
+                  scan_days: Optional[int] = None):
     """Check new client email. `progress(**fields)` is called as the check moves along, for live status in the app."""
     report = progress or (lambda **_: None)
     user_id = user_id or current_user_id()
@@ -351,14 +352,20 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
         print(f"[Live Mode] Fetching unread emails for {mailbox['address']}...")
         from app.live_clients.email_client import fetch_live_unread_emails
         memory = get_mailbox_memory(user_id)
-        emails = fetch_live_unread_emails(
-            user=mailbox["address"], pwd=mailbox["password"], imap_url=mailbox["server"],
-            already_seen=get_seen_keys(user_id),
-            is_wanted=lambda sender: scope.match_client(clients, sender, sender) is not None,
-            stats=skipped, memory=memory, progress=report,
-            limit=min(10, email_budget),
-        )
-        save_mailbox_memory(user_id, memory)
+        if scan_days:
+            from app.live_clients.email_client import fetch_client_history
+            emails = fetch_client_history(mailbox["address"], mailbox["password"], mailbox["server"], days=scan_days,
+                                          is_wanted=lambda sender: scope.match_client(clients, sender, sender) is not None,
+                                          already_seen=get_seen_keys(user_id), limit=min(40, email_budget), stats=skipped, progress=report)
+        else:
+            emails = fetch_live_unread_emails(
+              user=mailbox["address"], pwd=mailbox["password"], imap_url=mailbox["server"],
+              already_seen=get_seen_keys(user_id),
+              is_wanted=lambda sender: scope.match_client(clients, sender, sender) is not None,
+              stats=skipped, memory=memory, progress=report,
+              limit=min(10, email_budget),
+            )
+            save_mailbox_memory(user_id, memory)
     else:
         emails = fetch_unprocessed_emails()[:email_budget]
 
@@ -436,7 +443,7 @@ def process_cycle(email_address: str = None, app_password: str = None, user_id: 
         report(stage="saving", message=f"Saving {len(pending_drafts)} draft repl{'ies' if len(pending_drafts) != 1 else 'y'} to Gmail")
         save_draft_replies(pending_drafts, mailbox)
 
-    if checked_uids and live_mode and MARK_CHECKED_AS_READ:
+    if checked_uids and live_mode and MARK_CHECKED_AS_READ and not scan_days:  # a scan of the past never changes read status
         from app.live_clients.email_client import mark_emails_read
         report(stage="saving", message=f"Marking {len(checked_uids)} checked email{'s' if len(checked_uids) != 1 else ''} as read")
         mark_emails_read(checked_uids, mailbox)

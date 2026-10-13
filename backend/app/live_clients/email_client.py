@@ -27,6 +27,67 @@ def _message_key(msg, uid: str) -> str:
     """Stable id for de-duplication: the Message-ID header, or the IMAP UID as a fallback."""
     return (msg.get("Message-ID") or "").strip() or f"uid:{uid}"
 
+def _imap_login(mail, user: str, pwd: str):
+    """Sign in with an app password, or with a Google access token ("oauth2:<token>") via XOAUTH2."""
+    if pwd and pwd.startswith("oauth2:"):
+        token = pwd[len("oauth2:"):]
+        mail.authenticate("XOAUTH2", lambda _: f"user={user}\x01auth=Bearer {token}\x01\x01".encode())
+    else:
+        mail.login(user, pwd)
+
+
+def fetch_client_history(user: str, pwd: str, imap_url: str = "imap.gmail.com", days: int = 60,
+                         is_wanted=None, already_seen: Optional[set] = None, limit: int = 40,
+                         stats: Optional[Dict] = None, progress=None) -> List[Dict]:
+    """Client emails from the last `days` days, read or unread, newest first. Read-only: nothing is
+    marked read, and the normal check's memory is left alone. Used for the first "scan the past" check."""
+    already_seen = already_seen or set()
+    report = progress or (lambda **_: None)
+    wanted = is_wanted or (lambda _sender: True)
+    try:
+        mail = imaplib.IMAP4_SSL(imap_url)
+        _imap_login(mail, user, pwd)
+        mail.select('inbox', readonly=True)
+        since = (datetime.utcnow() - timedelta(days=days)).strftime("%d-%b-%Y")
+        status, response = mail.uid('search', None, 'SINCE', since)
+        uids = sorted((int(u) for u in response[0].split()), reverse=True)
+        report(stage="reading", message=f"Looking through {len(uids)} emails from the last {days} days", read=0, to_read=len(uids))
+        candidates = []
+        for i in range(0, len(uids), HEADER_BATCH):
+            batch = uids[i:i + HEADER_BATCH]
+            status, data = mail.uid('fetch', ",".join(map(str, batch)), f'(UID BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])')
+            for part in data or []:
+                if not isinstance(part, tuple):
+                    continue
+                match = re.search(rb"UID (\d+)", part[0])
+                if not match:
+                    continue
+                uid, headers = int(match.group(1)), email.message_from_bytes(part[1])
+                key = _message_key(headers, str(uid))
+                sender = _decode(headers.get('From'))
+                if key not in already_seen and wanted(sender):
+                    candidates.append((uid, key))
+            report(read=min(i + HEADER_BATCH, len(uids)))
+        candidates.sort(reverse=True)
+        if stats is not None:
+            stats["client_emails_found"] = len(candidates)
+        parsed = []
+        for uid, key in candidates[:limit]:
+            status, data = mail.uid('fetch', str(uid), '(BODY.PEEK[])')
+            if not data or not isinstance(data[0], tuple):
+                continue
+            msg = email.message_from_bytes(data[0][1])
+            sender = _decode(msg.get('From')) or 'Unknown Sender'
+            parsed.append({"id": key, "uid": uid, "client": sender, "subject": _decode(msg.get('Subject')) or 'No Subject',
+                           "body": _read_body(msg), "date": msg.get('Date', datetime.utcnow().isoformat()),
+                           "processed": False, "bulk": is_bulk_mail(msg, sender)})
+        mail.logout()
+        return parsed
+    except Exception as e:
+        print(f"[Live Email Error] Failed to scan history: {e}")
+        return []
+
+
 def _read_body(msg) -> str:
     body = ""
     if msg.is_multipart():
@@ -71,7 +132,7 @@ def fetch_live_unread_emails(user: Optional[str] = None, pwd: Optional[str] = No
 
     try:
         mail = imaplib.IMAP4_SSL(imap_url)
-        mail.login(user, pwd)
+        _imap_login(mail, user, pwd)
         mail.select('inbox', readonly=True)
 
         uidvalidity = (mail.response('UIDVALIDITY')[1] or [b""])[0]
@@ -191,7 +252,7 @@ def test_email_connection(user: str, pwd: str, imap_url: str = "imap.gmail.com")
     """Quick connectivity test — returns True if credentials are valid."""
     try:
         mail = imaplib.IMAP4_SSL(imap_url)
-        mail.login(user, pwd)
+        _imap_login(mail, user, pwd)
         mail.select('inbox')
         mail.close()
         mail.logout()
@@ -217,7 +278,7 @@ def mark_emails_read(uids: List[int], mailbox: Dict) -> int:
         return 0
     try:
         mail = imaplib.IMAP4_SSL(imap_url)
-        mail.login(user, pwd)
+        _imap_login(mail, user, pwd)
         mail.select('inbox')  # writable this time: setting a flag is the whole point
         mail.uid('store', ",".join(map(str, uids)), '+FLAGS', r'(\Seen)')
         mail.logout()
@@ -234,7 +295,7 @@ def save_draft_replies(drafts: List[tuple], mailbox: Dict) -> int:
     saved = 0
     try:
         mail = imaplib.IMAP4_SSL(imap_url)
-        mail.login(user, pwd)
+        _imap_login(mail, user, pwd)
         drafts_folder = '[Gmail]/Drafts' if 'gmail' in imap_url.lower() else 'Drafts'
         for recipient, subject, body in drafts:
             mail.append(drafts_folder, '', imaplib.Time2Internaldate(time.time()), _draft_message(user, recipient, subject, body))
@@ -253,7 +314,7 @@ def save_draft_reply(original_sender: str, subject: str, reply_body: str, user: 
         
     try:
         mail = imaplib.IMAP4_SSL(imap_url)
-        mail.login(user, pwd)
+        _imap_login(mail, user, pwd)
         
         # Construct the email message
         msg = EmailMessage()
